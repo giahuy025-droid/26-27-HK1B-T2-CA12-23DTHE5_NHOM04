@@ -89,6 +89,10 @@ public class KaraokeClient {
                         System.out.println("Users in room: " + line.substring(6));
                     } else if (line.startsWith("NOW ")) {
                         System.out.println("Now playing: " + line.substring(4));
+                    } else if (line.startsWith("PAUSED ")) {
+                        System.out.println("Paused: " + line.substring(7));
+                    } else if (line.startsWith("RESUMED ")) {
+                        System.out.println("Resumed: " + line.substring(8));
                     } else {
                         System.out.println(line);
                     }
@@ -99,7 +103,7 @@ public class KaraokeClient {
         tx.setDaemon(true);
         tx.start();
 
-        System.out.println("Commands: songs | pick <num> | mic | quit");
+        System.out.println("Commands: songs | pick <num> | pause | resume | stop | mic | quit");
         Scanner sc = new Scanner(System.in);
         while (sc.hasNextLine()) {
             String cmd = sc.nextLine().trim();

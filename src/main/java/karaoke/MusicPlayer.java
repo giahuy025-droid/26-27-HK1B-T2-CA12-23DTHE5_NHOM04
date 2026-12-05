@@ -12,7 +12,9 @@ public class MusicPlayer extends Thread {
     private final Path file;
     private final BlockingQueue<byte[]> queue;
     private final Runnable onFinished;
+    private final Object pauseLock = new Object();
     private volatile boolean stopped;
+    private volatile boolean paused;
 
     public MusicPlayer(Path file, BlockingQueue<byte[]> queue, Runnable onFinished) {
         super("music-player");
@@ -22,8 +24,24 @@ public class MusicPlayer extends Thread {
         setDaemon(true);
     }
 
+    public boolean isPaused() {
+        return paused;
+    }
+
+    public void pausePlayback() {
+        paused = true;
+    }
+
+    public void resumePlayback() {
+        synchronized (pauseLock) {
+            paused = false;
+            pauseLock.notifyAll();
+        }
+    }
+
     public void end() {
         stopped = true;
+        resumePlayback();
         interrupt();
     }
 
@@ -33,6 +51,12 @@ public class MusicPlayer extends Thread {
              AudioInputStream in = AudioSystem.getAudioInputStream(AudioConfig.format(), raw)) {
             byte[] frame = new byte[AudioConfig.FRAME_BYTES];
             while (!stopped) {
+                synchronized (pauseLock) {
+                    while (paused && !stopped) {
+                        pauseLock.wait();
+                    }
+                }
+                if (stopped) break;
                 int n = in.readNBytes(frame, 0, frame.length);
                 if (n <= 0) break;
                 if (n < frame.length) Arrays.fill(frame, n, frame.length, (byte) 0);

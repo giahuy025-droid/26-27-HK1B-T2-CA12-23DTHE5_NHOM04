@@ -34,6 +34,7 @@ public class KaraokeServer {
     private final AtomicInteger nextId = new AtomicInteger(1);
     private DatagramSocket udp;
     private MusicPlayer player;
+    private String currentSong;
 
     public static void main(String[] args) throws Exception {
         Path dir = Paths.get(args.length > 0 ? args[0] : "songs");
@@ -183,6 +184,12 @@ public class KaraokeServer {
                     out.println("SONGLIST " + songList());
                 } else if (cmd.equals("PICK")) {
                     pick(arg, out);
+                } else if (cmd.equals("PAUSE")) {
+                    pauseSong(out);
+                } else if (cmd.equals("RESUME")) {
+                    resumeSong(out);
+                } else if (cmd.equals("STOP")) {
+                    stopSong(out);
                 } else if (cmd.equals("LEAVE")) {
                     break;
                 } else {
@@ -230,9 +237,59 @@ public class KaraokeServer {
         musicQueue.clear();
         Path song = songs.get(idx);
         String title = song.getFileName().toString().replaceAll("(?i)\\.wav$", "");
-        player = new MusicPlayer(song, musicQueue, () -> broadcastText("NOW (none)"));
+        currentSong = title;
+        MusicPlayer[] holder = new MusicPlayer[1];
+        holder[0] = new MusicPlayer(song, musicQueue, () -> onSongFinished(holder[0]));
+        player = holder[0];
         player.start();
         broadcastText("NOW " + title);
+    }
+
+    private synchronized void pauseSong(PrintWriter out) {
+        if (player == null) {
+            out.println("ERR No song is playing");
+            return;
+        }
+        if (player.isPaused()) {
+            out.println("ERR Already paused");
+            return;
+        }
+        player.pausePlayback();
+        musicQueue.clear();
+        broadcastText("PAUSED " + currentSong);
+    }
+
+    private synchronized void resumeSong(PrintWriter out) {
+        if (player == null) {
+            out.println("ERR No song is playing");
+            return;
+        }
+        if (!player.isPaused()) {
+            out.println("ERR Not paused");
+            return;
+        }
+        player.resumePlayback();
+        broadcastText("RESUMED " + currentSong);
+    }
+
+    private synchronized void stopSong(PrintWriter out) {
+        if (player == null) {
+            out.println("ERR No song is playing");
+            return;
+        }
+        player.end();
+        musicQueue.clear();
+        player = null;
+        currentSong = null;
+        broadcastText("NOW (none)");
+    }
+
+    private synchronized void onSongFinished(MusicPlayer finished) {
+        if (player == finished) {
+            player = null;
+            currentSong = null;
+            broadcastText("NOW (none)");
+        }
     }
 
     private void broadcastText(String msg) {
