@@ -57,8 +57,10 @@ public class KaraokeClientUI extends JFrame {
     private final NeonButton resumeBtn = new NeonButton("▶ Resume", BG_CARD_ALT);
     private final NeonButton stopBtn = new NeonButton("⏹ Stop", ACCENT_RED);
     private final NeonButton micBtn = new NeonButton("🎙 Mic: ON", ACCENT_GREEN);
-    private final JSlider volumeSlider = new JSlider(0, 100, 80);
-    private final JLabel volumeValueLabel = new JLabel("80%");
+    private final JSlider musicSlider = new JSlider(0, 100, 80);
+    private final JLabel musicValueLabel = new JLabel("80%");
+    private final JSlider vocalSlider = new JSlider(0, 100, 80);
+    private final JLabel vocalValueLabel = new JLabel("80%");
 
     private Socket tcp;
     private PrintWriter out;
@@ -70,7 +72,8 @@ public class KaraokeClientUI extends JFrame {
     private short clientId = -1;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
-    private volatile float volume = 0.8f;
+    private volatile float musicVolume = 0.8f;
+    private volatile float vocalVolume = 0.8f;
 
     public KaraokeClientUI() {
         super("KARAOKE LIVE • NHÓM 04");
@@ -211,13 +214,21 @@ public class KaraokeClientUI extends JFrame {
         JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
         audioControls.setOpaque(false);
         audioControls.add(micBtn);
-        audioControls.add(createMutedLabel("🔊 Volume"));
-        styleSlider(volumeSlider);
-        volumeSlider.setPreferredSize(new Dimension(150, 26));
-        volumeValueLabel.setForeground(ACCENT_CYAN);
-        volumeValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        audioControls.add(volumeSlider);
-        audioControls.add(volumeValueLabel);
+        audioControls.add(createMutedLabel("🎵 Music"));
+        styleSlider(musicSlider);
+        musicSlider.setPreferredSize(new Dimension(110, 26));
+        musicValueLabel.setForeground(ACCENT_PINK);
+        musicValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        audioControls.add(musicSlider);
+        audioControls.add(musicValueLabel);
+
+        audioControls.add(createMutedLabel("🎙 Vocal"));
+        styleSlider(vocalSlider);
+        vocalSlider.setPreferredSize(new Dimension(110, 26));
+        vocalValueLabel.setForeground(ACCENT_CYAN);
+        vocalValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        audioControls.add(vocalSlider);
+        audioControls.add(vocalValueLabel);
         bottomBar.add(audioControls, BorderLayout.EAST);
 
         root.add(bottomBar, BorderLayout.SOUTH);
@@ -253,10 +264,16 @@ public class KaraokeClientUI extends JFrame {
             micBtn.setAccentColor(on ? ACCENT_GREEN : BG_CARD_ALT);
         });
 
-        volumeSlider.addChangeListener(e -> {
-            int val = volumeSlider.getValue();
-            volume = val / 100f;
-            volumeValueLabel.setText(val + "%");
+        musicSlider.addChangeListener(e -> {
+            int val = musicSlider.getValue();
+            musicVolume = val / 100f;
+            musicValueLabel.setText(val + "%");
+        });
+
+        vocalSlider.addChangeListener(e -> {
+            int val = vocalSlider.getValue();
+            vocalVolume = val / 100f;
+            vocalValueLabel.setText(val + "%");
         });
 
         addWindowListener(new WindowAdapter() {
@@ -357,7 +374,8 @@ public class KaraokeClientUI extends JFrame {
                     udp.receive(p);
                     AudioPacket ap = AudioPacket.parse(p.getData(), p.getLength());
                     if (ap != null && ap.payload.length > 0 && speaker != null) {
-                        byte[] scaled = scaleVolume(ap.payload, volume);
+                        float gain = (ap.userId == Protocol.MUSIC_ID) ? musicVolume : vocalVolume;
+                        byte[] scaled = scaleVolume(ap.payload, gain);
                         speaker.write(scaled, 0, scaled.length);
                         visualizer.pushAudio(scaled);
                     }
@@ -517,7 +535,8 @@ public class KaraokeClientUI extends JFrame {
         resumeBtn.setEnabled(enabled);
         stopBtn.setEnabled(enabled);
         micBtn.setEnabled(enabled);
-        volumeSlider.setEnabled(enabled);
+        musicSlider.setEnabled(enabled);
+        vocalSlider.setEnabled(enabled);
     }
 
     private void appendLog(String text) {
