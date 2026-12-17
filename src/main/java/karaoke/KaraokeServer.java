@@ -1,5 +1,7 @@
 package karaoke;
 
+import javax.sound.sampled.AudioInputStream;
+import javax.sound.sampled.AudioSystem;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +22,7 @@ public class KaraokeServer {
         final PrintWriter out;
         final BlockingQueue<byte[]> voiceQueue = new ArrayBlockingQueue<>(5);
         volatile SocketAddress udpAddr;
+        volatile int readySongIdx = -1;
 
         Member(short id, String name, PrintWriter out) {
             this.id = id;
@@ -30,11 +33,15 @@ public class KaraokeServer {
 
     private final Map<Short, Member> members = new ConcurrentHashMap<>();
     private final List<Path> songs = new ArrayList<>();
-    private final BlockingQueue<byte[]> musicQueue = new ArrayBlockingQueue<>(4);
     private final AtomicInteger nextId = new AtomicInteger(1);
     private DatagramSocket udp;
-    private MusicPlayer player;
-    private String currentSong;
+    private volatile int currentSongIdx = -1;
+    private volatile String currentSongTitle;
+    private volatile byte[] currentSongPcm;
+    private volatile boolean songPlaying = false;
+    private volatile boolean songPaused = false;
+    private volatile int songPosBytes = 0;
+    private volatile int songPickSeq = 0;
 
     public static void main(String[] args) throws Exception {
         Path dir = Paths.get(args.length > 0 ? args[0] : "songs");
@@ -52,9 +59,13 @@ public class KaraokeServer {
         mix.setDaemon(true);
         mix.start();
 
+        Thread fileTcp = new Thread(this::fileLoop, "file-tcp");
+        fileTcp.setDaemon(true);
+        fileTcp.start();
+
         try (ServerSocket tcp = new ServerSocket(Protocol.TCP_PORT)) {
-            System.out.println("Server started: TCP " + Protocol.TCP_PORT + ", UDP " + AudioConfig.UDP_PORT
-                    + ", " + songs.size() + " songs in " + dir.toAbsolutePath());
+            System.out.println("Server started: TCP " + Protocol.TCP_PORT + ", FILE " + Protocol.FILE_PORT
+                    + ", UDP " + AudioConfig.UDP_PORT + ", " + songs.size() + " songs in " + dir.toAbsolutePath());
             while (true) {
                 Socket s = tcp.accept();
                 Thread h = new Thread(() -> handle(s), "client-" + s.getRemoteSocketAddress());
@@ -100,16 +111,19 @@ public class KaraokeServer {
         }
     }
 
-    /** Cứ mỗi 20 ms trộn nhạc nền và giọng hát các thành viên rồi gửi qua UDP. */
+    /** Cứ mỗi 20 ms cập nhật tiến độ bài hát và trộn giọng hát các thành viên gửi qua UDP. */
     private void mixLoop() {
         long next = System.nanoTime();
         int seq = 0;
         List<byte[]> frames = new ArrayList<>();
         while (true) {
+            if (songPlaying && !songPaused && currentSongPcm != null) {
+                songPosBytes += AudioConfig.FRAME_BYTES;
+                if (songPosBytes >= currentSongPcm.length) {
+                    onSongFinished();
+                }
+            }
             frames.clear();
-            byte[] music = musicQueue.poll();
-            if (music != null)
-                frames.add(music);
             for (Member m : members.values()) {
                 byte[] voice = m.voiceQueue.poll();
                 if (voice != null)
@@ -184,6 +198,8 @@ public class KaraokeServer {
                     out.println("SONGLIST " + songList());
                 } else if (cmd.equals("PICK")) {
                     pick(arg, out);
+                } else if (cmd.equals("READY")) {
+                    markReady(me, arg);
                 } else if (cmd.equals("PAUSE")) {
                     pauseSong(out);
                 } else if (cmd.equals("RESUME")) {
@@ -220,6 +236,34 @@ public class KaraokeServer {
         return members.values().stream().map(m -> m.name).sorted().collect(Collectors.joining(","));
     }
 
+    private void fileLoop() {
+        try (ServerSocket fileTcp = new ServerSocket(Protocol.FILE_PORT)) {
+            while (true) {
+                Socket s = fileTcp.accept();
+                Thread t = new Thread(() -> handleFileRequest(s), "file-tx-" + s.getRemoteSocketAddress());
+                t.setDaemon(true);
+                t.start();
+            }
+        } catch (IOException e) {
+            System.out.println("File server error: " + e);
+        }
+    }
+
+    private void handleFileRequest(Socket s) {
+        try (s;
+             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+             OutputStream out = s.getOutputStream()) {
+            String line = in.readLine();
+            if (line == null || !line.startsWith("GET ")) return;
+            int idx = Integer.parseInt(line.substring(4).trim());
+            byte[] pcm = currentSongPcm;
+            if (idx == currentSongIdx && pcm != null) {
+                out.write(pcm);
+                out.flush();
+            }
+        } catch (Exception ignored) { }
+    }
+
     private synchronized void pick(String arg, PrintWriter out) {
         int idx;
         try {
@@ -232,64 +276,130 @@ public class KaraokeServer {
             out.println("ERR Song not found");
             return;
         }
-        if (player != null)
-            player.end();
-        musicQueue.clear();
         Path song = songs.get(idx);
+        byte[] pcm;
+        try {
+            pcm = loadNormalizedPcm(song);
+        } catch (Exception e) {
+            out.println("ERR Cannot load song: " + e.getMessage());
+            return;
+        }
+
         String title = song.getFileName().toString().replaceAll("(?i)\\.wav$", "");
-        currentSong = title;
-        MusicPlayer[] holder = new MusicPlayer[1];
-        holder[0] = new MusicPlayer(song, musicQueue, () -> onSongFinished(holder[0]));
-        player = holder[0];
-        player.start();
-        broadcastText("NOW " + title);
+        songPlaying = false;
+        songPaused = false;
+        songPosBytes = 0;
+        currentSongIdx = idx;
+        currentSongTitle = title;
+        currentSongPcm = pcm;
+        final int pickSeq = ++songPickSeq;
+        for (Member m : members.values()) {
+            m.readySongIdx = -1;
+        }
+
+        broadcastText("LOAD " + idx + " " + pcm.length + " " + title);
+
+        Thread syncWaiter = new Thread(() -> waitAndStart(idx, title, pickSeq), "sync-waiter-" + pickSeq);
+        syncWaiter.setDaemon(true);
+        syncWaiter.start();
+    }
+
+    private void waitAndStart(int idx, String title, int pickSeq) {
+        long deadline = System.currentTimeMillis() + 3000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (songPickSeq != pickSeq) return;
+            boolean allReady = !members.isEmpty();
+            for (Member m : members.values()) {
+                if (m.readySongIdx != idx) {
+                    allReady = false;
+                    break;
+                }
+            }
+            if (allReady) break;
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        synchronized (this) {
+            if (songPickSeq != pickSeq || currentSongIdx != idx) return;
+            songPosBytes = 0;
+            songPaused = false;
+            songPlaying = true;
+            broadcastText("START " + idx + " 0");
+            broadcastText("NOW " + title);
+        }
+    }
+
+    private synchronized void markReady(Member me, String arg) {
+        try {
+            me.readySongIdx = Integer.parseInt(arg.trim());
+        } catch (NumberFormatException ignored) { }
+    }
+
+    private static byte[] loadNormalizedPcm(Path file) throws Exception {
+        try (AudioInputStream raw = AudioSystem.getAudioInputStream(file.toFile());
+             AudioInputStream in = AudioSystem.getAudioInputStream(AudioConfig.format(), raw)) {
+            return in.readAllBytes();
+        }
     }
 
     private synchronized void pauseSong(PrintWriter out) {
-        if (player == null) {
+        if (currentSongIdx < 0 || (!songPlaying && !songPaused)) {
             out.println("ERR No song is playing");
             return;
         }
-        if (player.isPaused()) {
+        if (songPaused) {
             out.println("ERR Already paused");
             return;
         }
-        player.pausePlayback();
-        musicQueue.clear();
-        broadcastText("PAUSED " + currentSong);
+        songPlaying = false;
+        songPaused = true;
+        broadcastText("PAUSED " + currentSongTitle);
     }
 
     private synchronized void resumeSong(PrintWriter out) {
-        if (player == null) {
+        if (currentSongIdx < 0 || (!songPlaying && !songPaused)) {
             out.println("ERR No song is playing");
             return;
         }
-        if (!player.isPaused()) {
+        if (!songPaused) {
             out.println("ERR Not paused");
             return;
         }
-        player.resumePlayback();
-        broadcastText("RESUMED " + currentSong);
+        int offsetMs = (songPosBytes / AudioConfig.FRAME_BYTES) * AudioConfig.FRAME_MS;
+        songPaused = false;
+        songPlaying = true;
+        broadcastText("START " + currentSongIdx + " " + offsetMs);
+        broadcastText("RESUMED " + currentSongTitle);
     }
 
     private synchronized void stopSong(PrintWriter out) {
-        if (player == null) {
+        if (currentSongIdx < 0) {
             out.println("ERR No song is playing");
             return;
         }
-        player.end();
-        musicQueue.clear();
-        player = null;
-        currentSong = null;
+        clearSongState();
         broadcastText("NOW (none)");
     }
 
-    private synchronized void onSongFinished(MusicPlayer finished) {
-        if (player == finished) {
-            player = null;
-            currentSong = null;
+    private synchronized void onSongFinished() {
+        if (currentSongIdx >= 0) {
+            clearSongState();
             broadcastText("NOW (none)");
         }
+    }
+
+    private void clearSongState() {
+        songPickSeq++;
+        songPlaying = false;
+        songPaused = false;
+        songPosBytes = 0;
+        currentSongIdx = -1;
+        currentSongTitle = null;
+        currentSongPcm = null;
     }
 
     private void broadcastText(String msg) {
