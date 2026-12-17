@@ -1,0 +1,742 @@
+package karaoke;
+
+import javax.sound.sampled.*;
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.plaf.basic.BasicSliderUI;
+import java.awt.*;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.awt.geom.RoundRectangle2D;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Giao diện đồ họa Java Swing hiện đại (Dark Neon Karaoke) cho Karaoke Client.
+ */
+public class KaraokeClientUI extends JFrame {
+
+    // Bảng màu Dark Neon Karaoke
+    private static final Color BG_DARK = new Color(13, 15, 23);
+    private static final Color BG_CARD = new Color(22, 26, 40);
+    private static final Color BG_CARD_ALT = new Color(30, 35, 54);
+    private static final Color ACCENT_PINK = new Color(255, 46, 147);
+    private static final Color ACCENT_CYAN = new Color(0, 229, 255);
+    private static final Color ACCENT_GREEN = new Color(46, 213, 115);
+    private static final Color ACCENT_RED = new Color(255, 71, 87);
+    private static final Color TEXT_PRIMARY = new Color(242, 244, 255);
+    private static final Color TEXT_MUTED = new Color(148, 158, 184);
+
+    private final JTextField hostField = createStyledField("127.0.0.1", 11);
+    private final JTextField nameField = createStyledField("Singer", 9);
+    private final NeonButton connectBtn = new NeonButton("CONNECT", ACCENT_PINK);
+    private final JLabel statusDot = new JLabel("●");
+    private final JLabel statusLabel = new JLabel("Offline");
+
+    private final DefaultListModel<String> usersModel = new DefaultListModel<>();
+    private final JList<String> usersList = new JList<>(usersModel);
+
+    private final DefaultListModel<String> songsModel = new DefaultListModel<>();
+    private final JList<String> songsList = new JList<>(songsModel);
+    private final List<Integer> songIds = new ArrayList<>();
+
+    private final JLabel nowPlayingTitle = new JLabel("READY TO SING", SwingConstants.CENTER);
+    private final JLabel nowPlayingSub = new JLabel("Select a song from the library to start", SwingConstants.CENTER);
+    private final VisualizerPanel visualizer = new VisualizerPanel();
+    private final JTextArea logArea = new JTextArea();
+
+    private final NeonButton refreshSongsBtn = new NeonButton("Refresh", BG_CARD_ALT);
+    private final NeonButton pickBtn = new NeonButton("▶ Sing This", ACCENT_CYAN);
+    private final NeonButton pauseBtn = new NeonButton("⏸ Pause", BG_CARD_ALT);
+    private final NeonButton resumeBtn = new NeonButton("▶ Resume", BG_CARD_ALT);
+    private final NeonButton stopBtn = new NeonButton("⏹ Stop", ACCENT_RED);
+    private final NeonButton micBtn = new NeonButton("🎙 Mic: ON", ACCENT_GREEN);
+    private final JSlider volumeSlider = new JSlider(0, 100, 80);
+    private final JLabel volumeValueLabel = new JLabel("80%");
+
+    private Socket tcp;
+    private PrintWriter out;
+    private DatagramSocket udp;
+    private InetAddress serverAddr;
+    private TargetDataLine mic;
+    private SourceDataLine speaker;
+
+    private short clientId = -1;
+    private final AtomicBoolean connected = new AtomicBoolean(false);
+    private final AtomicBoolean micOn = new AtomicBoolean(true);
+    private volatile float volume = 0.8f;
+
+    public KaraokeClientUI() {
+        super("KARAOKE LIVE • NHÓM 04");
+        setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
+        setSize(1040, 660);
+        setMinimumSize(new Dimension(860, 560));
+        setLocationRelativeTo(null);
+
+        initLayout();
+        initListeners();
+        setControlsEnabled(false);
+    }
+
+    private void initLayout() {
+        JPanel root = new JPanel(new BorderLayout(14, 14)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                Graphics2D g2 = (Graphics2D) g.create();
+                GradientPaint gp = new GradientPaint(0, 0, BG_DARK, getWidth(), getHeight(), new Color(20, 14, 34));
+                g2.setPaint(gp);
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.dispose();
+            }
+        };
+        root.setBorder(new EmptyBorder(14, 16, 14, 16));
+        setContentPane(root);
+
+        // TOP BAR
+        RoundedPanel topBar = new RoundedPanel(18, BG_CARD);
+        topBar.setLayout(new BorderLayout(12, 0));
+        topBar.setBorder(new EmptyBorder(10, 16, 10, 16));
+
+        JLabel brand = new JLabel("🎤 KARAOKE LIVE");
+        brand.setFont(new Font("Segoe UI", Font.BOLD, 18));
+        brand.setForeground(ACCENT_PINK);
+        topBar.add(brand, BorderLayout.WEST);
+
+        JPanel connForm = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        connForm.setOpaque(false);
+        connForm.add(createMutedLabel("Server"));
+        connForm.add(hostField);
+        connForm.add(createMutedLabel("Name"));
+        connForm.add(nameField);
+        connForm.add(connectBtn);
+        statusDot.setForeground(ACCENT_RED);
+        statusDot.setFont(new Font("Segoe UI", Font.PLAIN, 14));
+        statusLabel.setForeground(TEXT_MUTED);
+        statusLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        connForm.add(statusDot);
+        connForm.add(statusLabel);
+        topBar.add(connForm, BorderLayout.EAST);
+        root.add(topBar, BorderLayout.NORTH);
+
+        // LEFT SIDEBAR: Users + Songs
+        JPanel leftPanel = new JPanel(new GridLayout(2, 1, 0, 12));
+        leftPanel.setOpaque(false);
+        leftPanel.setPreferredSize(new Dimension(290, 0));
+
+        // Users Card
+        RoundedPanel usersCard = new RoundedPanel(18, BG_CARD);
+        usersCard.setLayout(new BorderLayout(0, 8));
+        usersCard.setBorder(new EmptyBorder(12, 14, 12, 14));
+        JLabel usersTitle = new JLabel("SINGERS IN ROOM");
+        usersTitle.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        usersTitle.setForeground(ACCENT_CYAN);
+        usersCard.add(usersTitle, BorderLayout.NORTH);
+        styleList(usersList);
+        usersCard.add(wrapScroll(usersList), BorderLayout.CENTER);
+        leftPanel.add(usersCard);
+
+        // Songs Card
+        RoundedPanel songsCard = new RoundedPanel(18, BG_CARD);
+        songsCard.setLayout(new BorderLayout(0, 8));
+        songsCard.setBorder(new EmptyBorder(12, 14, 12, 14));
+        JLabel songsTitle = new JLabel("SONG LIBRARY");
+        songsTitle.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        songsTitle.setForeground(ACCENT_PINK);
+        songsCard.add(songsTitle, BorderLayout.NORTH);
+        styleList(songsList);
+        songsCard.add(wrapScroll(songsList), BorderLayout.CENTER);
+        JPanel songBtns = new JPanel(new GridLayout(1, 2, 8, 0));
+        songBtns.setOpaque(false);
+        songBtns.add(refreshSongsBtn);
+        songBtns.add(pickBtn);
+        songsCard.add(songBtns, BorderLayout.SOUTH);
+        leftPanel.add(songsCard);
+
+        root.add(leftPanel, BorderLayout.WEST);
+
+        // CENTER STAGE: Now Playing + Visualizer + Lyrics/Activity
+        RoundedPanel stageCard = new RoundedPanel(22, BG_CARD);
+        stageCard.setLayout(new BorderLayout(0, 12));
+        stageCard.setBorder(new EmptyBorder(18, 20, 16, 20));
+
+        JPanel nowPlayingBox = new JPanel(new GridLayout(2, 1, 0, 4));
+        nowPlayingBox.setOpaque(false);
+        nowPlayingTitle.setFont(new Font("Segoe UI", Font.BOLD, 24));
+        nowPlayingTitle.setForeground(TEXT_PRIMARY);
+        nowPlayingSub.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        nowPlayingSub.setForeground(TEXT_MUTED);
+        nowPlayingBox.add(nowPlayingTitle);
+        nowPlayingBox.add(nowPlayingSub);
+        stageCard.add(nowPlayingBox, BorderLayout.NORTH);
+
+        JPanel centerContent = new JPanel(new BorderLayout(0, 12));
+        centerContent.setOpaque(false);
+        visualizer.setPreferredSize(new Dimension(0, 140));
+        centerContent.add(visualizer, BorderLayout.NORTH);
+
+        logArea.setEditable(false);
+        logArea.setFont(new Font("Consolas", Font.PLAIN, 13));
+        logArea.setBackground(new Color(16, 19, 30));
+        logArea.setForeground(new Color(210, 220, 245));
+        logArea.setBorder(new EmptyBorder(10, 12, 10, 12));
+        JScrollPane logScroll = wrapScroll(logArea);
+        logScroll.setBorder(BorderFactory.createTitledBorder(
+                BorderFactory.createLineBorder(BG_CARD_ALT),
+                "LIVE STAGE & LYRICS",
+                0, 0, new Font("Segoe UI", Font.BOLD, 11), TEXT_MUTED));
+        centerContent.add(logScroll, BorderLayout.CENTER);
+
+        stageCard.add(centerContent, BorderLayout.CENTER);
+        root.add(stageCard, BorderLayout.CENTER);
+
+        // BOTTOM PLAYER BAR
+        RoundedPanel bottomBar = new RoundedPanel(18, BG_CARD);
+        bottomBar.setLayout(new BorderLayout(12, 0));
+        bottomBar.setBorder(new EmptyBorder(10, 18, 10, 18));
+
+        JPanel playbackControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        playbackControls.setOpaque(false);
+        playbackControls.add(pauseBtn);
+        playbackControls.add(resumeBtn);
+        playbackControls.add(stopBtn);
+        bottomBar.add(playbackControls, BorderLayout.WEST);
+
+        JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
+        audioControls.setOpaque(false);
+        audioControls.add(micBtn);
+        audioControls.add(createMutedLabel("🔊 Volume"));
+        styleSlider(volumeSlider);
+        volumeSlider.setPreferredSize(new Dimension(150, 26));
+        volumeValueLabel.setForeground(ACCENT_CYAN);
+        volumeValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        audioControls.add(volumeSlider);
+        audioControls.add(volumeValueLabel);
+        bottomBar.add(audioControls, BorderLayout.EAST);
+
+        root.add(bottomBar, BorderLayout.SOUTH);
+    }
+
+    private void initListeners() {
+        connectBtn.addActionListener(e -> {
+            if (connected.get()) disconnect();
+            else connect();
+        });
+
+        refreshSongsBtn.addActionListener(e -> sendCommand("SONGS"));
+        pickBtn.addActionListener(e -> pickSelectedSong());
+        songsList.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && connected.get()) pickSelectedSong();
+            }
+        });
+
+        pauseBtn.addActionListener(e -> sendCommand("PAUSE"));
+        resumeBtn.addActionListener(e -> sendCommand("RESUME"));
+        stopBtn.addActionListener(e -> sendCommand("STOP"));
+
+        micBtn.addActionListener(e -> {
+            if (mic == null) {
+                appendLog("No microphone available.");
+                return;
+            }
+            boolean on = !micOn.get();
+            micOn.set(on);
+            micBtn.setText(on ? "🎙 Mic: ON" : "🔇 Mic: OFF");
+            micBtn.setAccentColor(on ? ACCENT_GREEN : BG_CARD_ALT);
+        });
+
+        volumeSlider.addChangeListener(e -> {
+            int val = volumeSlider.getValue();
+            volume = val / 100f;
+            volumeValueLabel.setText(val + "%");
+        });
+
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                disconnect();
+                dispose();
+                System.exit(0);
+            }
+        });
+    }
+
+    private void connect() {
+        String host = hostField.getText().trim();
+        String name = nameField.getText().trim();
+        if (host.isEmpty()) host = "127.0.0.1";
+        if (name.isEmpty()) name = "Singer";
+
+        connectBtn.setEnabled(false);
+        statusDot.setForeground(Color.ORANGE);
+        statusLabel.setText("Connecting...");
+
+        final String finalHost = host;
+        final String finalName = name;
+
+        new Thread(() -> {
+            try {
+                tcp = new Socket(finalHost, Protocol.TCP_PORT);
+                BufferedReader in = new BufferedReader(
+                        new InputStreamReader(tcp.getInputStream(), StandardCharsets.UTF_8));
+                out = new PrintWriter(
+                        new OutputStreamWriter(tcp.getOutputStream(), StandardCharsets.UTF_8), true);
+
+                out.println("JOIN " + finalName);
+                String resp = in.readLine();
+                if (resp == null || !resp.startsWith("JOINED ")) {
+                    throw new IOException("Server rejected join: " + resp);
+                }
+                clientId = Short.parseShort(resp.substring(7).trim());
+
+                udp = new DatagramSocket();
+                serverAddr = InetAddress.getByName(finalHost);
+                byte[] reg = new AudioPacket(clientId, 0, 0, new byte[0]).toBytes();
+                udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
+
+                speaker = AudioSystem.getSourceDataLine(AudioConfig.format());
+                speaker.open(AudioConfig.format(), AudioConfig.FRAME_BYTES * 8);
+                speaker.start();
+
+                mic = openMic();
+                connected.set(true);
+
+                SwingUtilities.invokeLater(() -> {
+                    statusDot.setForeground(ACCENT_GREEN);
+                    statusLabel.setText("Online • ID " + clientId);
+                    statusLabel.setForeground(ACCENT_GREEN);
+                    connectBtn.setText("DISCONNECT");
+                    connectBtn.setAccentColor(ACCENT_RED);
+                    connectBtn.setEnabled(true);
+                    hostField.setEnabled(false);
+                    nameField.setEnabled(false);
+                    setControlsEnabled(true);
+                    if (mic == null) {
+                        micBtn.setText("No Mic");
+                        micBtn.setEnabled(false);
+                    } else {
+                        micOn.set(true);
+                        micBtn.setText("🎙 Mic: ON");
+                        micBtn.setAccentColor(ACCENT_GREEN);
+                    }
+                    appendLog("✓ Joined room as " + finalName + " (ID=" + clientId + ")");
+                });
+
+                startAudioThreads();
+                sendCommand("SONGS");
+                readTcpLoop(in);
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    JOptionPane.showMessageDialog(this,
+                            "Connection failed: " + ex.getMessage(),
+                            "Error", JOptionPane.ERROR_MESSAGE);
+                    connectBtn.setEnabled(true);
+                    statusDot.setForeground(ACCENT_RED);
+                    statusLabel.setText("Offline");
+                    statusLabel.setForeground(TEXT_MUTED);
+                });
+                closeResources();
+            }
+        }, "connect-thread").start();
+    }
+
+    private void startAudioThreads() {
+        Thread udpRx = new Thread(() -> {
+            byte[] buf = new byte[2048];
+            try {
+                while (connected.get() && !udp.isClosed()) {
+                    DatagramPacket p = new DatagramPacket(buf, buf.length);
+                    udp.receive(p);
+                    AudioPacket ap = AudioPacket.parse(p.getData(), p.getLength());
+                    if (ap != null && ap.payload.length > 0 && speaker != null) {
+                        byte[] scaled = scaleVolume(ap.payload, volume);
+                        speaker.write(scaled, 0, scaled.length);
+                        visualizer.pushAudio(scaled);
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, "ui-udp-rx");
+        udpRx.setDaemon(true);
+        udpRx.start();
+
+        if (mic != null) {
+            Thread micTx = new Thread(() -> {
+                byte[] frame = new byte[AudioConfig.FRAME_BYTES];
+                int seq = 1;
+                long t0 = System.currentTimeMillis();
+                try {
+                    while (connected.get() && !udp.isClosed()) {
+                        int n = 0;
+                        while (n < frame.length) {
+                            int r = mic.read(frame, n, frame.length - n);
+                            if (r <= 0) break;
+                            n += r;
+                        }
+                        if (n < frame.length) break;
+                        if (micOn.get()) {
+                            byte[] data = new AudioPacket(clientId, seq++,
+                                    (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
+                            udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }, "ui-mic-tx");
+            micTx.setDaemon(true);
+            micTx.start();
+        }
+    }
+
+    private void readTcpLoop(BufferedReader in) {
+        try {
+            String line;
+            while ((line = in.readLine()) != null) {
+                final String msg = line;
+                SwingUtilities.invokeLater(() -> handleServerMessage(msg));
+            }
+        } catch (IOException ignored) {
+        } finally {
+            if (connected.get()) {
+                SwingUtilities.invokeLater(() -> {
+                    appendLog("Disconnected from server.");
+                    disconnect();
+                });
+            }
+        }
+    }
+
+    private void handleServerMessage(String line) {
+        if (line.startsWith("SONGLIST ")) {
+            songsModel.clear();
+            songIds.clear();
+            String raw = line.substring(9).trim();
+            if (!raw.isEmpty()) {
+                for (String item : raw.split(";")) {
+                    String[] parts = item.split("\\|", 2);
+                    if (parts.length == 2) {
+                        try {
+                            songIds.add(Integer.parseInt(parts[0]));
+                            songsModel.addElement("♪  " + parts[1]);
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+        } else if (line.startsWith("USERS ")) {
+            usersModel.clear();
+            String raw = line.substring(6).trim();
+            if (!raw.isEmpty()) {
+                for (String u : raw.split(",")) {
+                    usersModel.addElement("👤  " + u);
+                }
+            }
+        } else if (line.startsWith("NOW ")) {
+            String song = line.substring(4);
+            nowPlayingTitle.setText(song.equals("(none)") ? "READY TO SING" : "♪ " + song);
+            nowPlayingSub.setText(song.equals("(none)") ? "Select a song from the library" : "Now Playing • Live Mix");
+            appendLog("▶ Now playing: " + song);
+        } else if (line.startsWith("PAUSED ")) {
+            String song = line.substring(7);
+            nowPlayingTitle.setText("⏸ " + song);
+            nowPlayingSub.setText("Paused");
+            appendLog("⏸ Paused: " + song);
+        } else if (line.startsWith("RESUMED ")) {
+            String song = line.substring(8);
+            nowPlayingTitle.setText("♪ " + song);
+            nowPlayingSub.setText("Now Playing • Live Mix");
+            appendLog("▶ Resumed: " + song);
+        } else {
+            appendLog(line);
+        }
+    }
+
+    private void pickSelectedSong() {
+        int idx = songsList.getSelectedIndex();
+        if (idx < 0 || idx >= songIds.size()) {
+            appendLog("Please select a song from the library.");
+            return;
+        }
+        sendCommand("PICK " + songIds.get(idx));
+    }
+
+    private void sendCommand(String cmd) {
+        if (connected.get() && out != null) {
+            out.println(cmd);
+        }
+    }
+
+    private void disconnect() {
+        if (connected.compareAndSet(true, false)) {
+            if (out != null) out.println("LEAVE");
+        }
+        closeResources();
+        SwingUtilities.invokeLater(() -> {
+            statusDot.setForeground(ACCENT_RED);
+            statusLabel.setText("Offline");
+            statusLabel.setForeground(TEXT_MUTED);
+            connectBtn.setText("CONNECT");
+            connectBtn.setAccentColor(ACCENT_PINK);
+            connectBtn.setEnabled(true);
+            hostField.setEnabled(true);
+            nameField.setEnabled(true);
+            setControlsEnabled(false);
+            usersModel.clear();
+            songsModel.clear();
+            songIds.clear();
+            nowPlayingTitle.setText("READY TO SING");
+            nowPlayingSub.setText("Select a song from the library to start");
+            visualizer.reset();
+        });
+    }
+
+    private void closeResources() {
+        try { if (mic != null) mic.close(); } catch (Exception ignored) {}
+        try { if (speaker != null) speaker.close(); } catch (Exception ignored) {}
+        try { if (udp != null) udp.close(); } catch (Exception ignored) {}
+        try { if (tcp != null) tcp.close(); } catch (Exception ignored) {}
+        mic = null;
+        speaker = null;
+        udp = null;
+        tcp = null;
+        out = null;
+    }
+
+    private void setControlsEnabled(boolean enabled) {
+        refreshSongsBtn.setEnabled(enabled);
+        pickBtn.setEnabled(enabled);
+        pauseBtn.setEnabled(enabled);
+        resumeBtn.setEnabled(enabled);
+        stopBtn.setEnabled(enabled);
+        micBtn.setEnabled(enabled);
+        volumeSlider.setEnabled(enabled);
+    }
+
+    private void appendLog(String text) {
+        logArea.append(text + "\n");
+        logArea.setCaretPosition(logArea.getDocument().getLength());
+    }
+
+    private static TargetDataLine openMic() {
+        try {
+            AudioFormat fmt = AudioConfig.format();
+            TargetDataLine line = AudioSystem.getTargetDataLine(fmt);
+            line.open(fmt, AudioConfig.FRAME_BYTES * 4);
+            line.start();
+            return line;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] scaleVolume(byte[] pcm, float gain) {
+        if (gain >= 0.99f) return pcm;
+        byte[] out = new byte[pcm.length];
+        for (int i = 0; i < pcm.length; i += 2) {
+            short s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            int scaled = Math.round(s * gain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            out[i] = (byte) (scaled & 0xFF);
+            out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+        return out;
+    }
+
+    // --- UI Helpers ---
+    private static JTextField createStyledField(String text, int cols) {
+        JTextField f = new JTextField(text, cols);
+        f.setBackground(BG_CARD_ALT);
+        f.setForeground(TEXT_PRIMARY);
+        f.setCaretColor(ACCENT_CYAN);
+        f.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        f.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(55, 62, 92)),
+                new EmptyBorder(5, 8, 5, 8)));
+        return f;
+    }
+
+    private static JLabel createMutedLabel(String text) {
+        JLabel l = new JLabel(text);
+        l.setForeground(TEXT_MUTED);
+        l.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        return l;
+    }
+
+    private static void styleList(JList<String> list) {
+        list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        list.setBackground(new Color(16, 19, 30));
+        list.setForeground(TEXT_PRIMARY);
+        list.setSelectionBackground(new Color(255, 46, 147, 90));
+        list.setSelectionForeground(Color.WHITE);
+        list.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        list.setFixedCellHeight(30);
+    }
+
+    private static JScrollPane wrapScroll(Component c) {
+        JScrollPane sp = new JScrollPane(c);
+        sp.setBorder(BorderFactory.createLineBorder(new Color(38, 44, 68)));
+        sp.getViewport().setBackground(new Color(16, 19, 30));
+        return sp;
+    }
+
+    private static void styleSlider(JSlider slider) {
+        slider.setOpaque(false);
+        slider.setUI(new BasicSliderUI(slider) {
+            @Override
+            public void paintTrack(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int cy = trackRect.y + trackRect.height / 2;
+                g2.setColor(BG_CARD_ALT);
+                g2.fillRoundRect(trackRect.x, cy - 3, trackRect.width, 6, 6, 6);
+                int fillW = thumbRect.x + thumbRect.width / 2 - trackRect.x;
+                g2.setColor(ACCENT_CYAN);
+                g2.fillRoundRect(trackRect.x, cy - 3, Math.max(0, fillW), 6, 6, 6);
+                g2.dispose();
+            }
+
+            @Override
+            public void paintThumb(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(Color.WHITE);
+                g2.fillOval(thumbRect.x + 2, thumbRect.y + 4, 12, 12);
+                g2.dispose();
+            }
+        });
+    }
+
+    static class RoundedPanel extends JPanel {
+        private final int radius;
+        private final Color bg;
+
+        RoundedPanel(int radius, Color bg) {
+            this.radius = radius;
+            this.bg = bg;
+            setOpaque(false);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(bg);
+            g2.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), radius, radius));
+            g2.setColor(new Color(255, 255, 255, 18));
+            g2.draw(new RoundRectangle2D.Float(0, 0, getWidth() - 1f, getHeight() - 1f, radius, radius));
+            g2.dispose();
+            super.paintComponent(g);
+        }
+    }
+
+    static class NeonButton extends JButton {
+        private Color accent;
+        private boolean hovered = false;
+
+        NeonButton(String text, Color accent) {
+            super(text);
+            this.accent = accent;
+            setFont(new Font("Segoe UI", Font.BOLD, 12));
+            setForeground(Color.WHITE);
+            setFocusPainted(false);
+            setBorderPainted(false);
+            setContentAreaFilled(false);
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            setBorder(new EmptyBorder(8, 16, 8, 16));
+            addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { hovered = true; repaint(); }
+                @Override public void mouseExited(MouseEvent e) { hovered = false; repaint(); }
+            });
+        }
+
+        void setAccentColor(Color c) {
+            this.accent = c;
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            Color base = isEnabled() ? (hovered ? accent.brighter() : accent) : new Color(45, 50, 70);
+            g2.setColor(base);
+            g2.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), 14, 14));
+            g2.dispose();
+            super.paintComponent(g);
+        }
+    }
+
+    static class VisualizerPanel extends JPanel {
+        private final float[] bars = new float[32];
+
+        VisualizerPanel() {
+            setOpaque(false);
+            Timer timer = new Timer(45, e -> {
+                for (int i = 0; i < bars.length; i++) {
+                    bars[i] *= 0.82f;
+                }
+                repaint();
+            });
+            timer.start();
+        }
+
+        void pushAudio(byte[] pcm) {
+            int step = Math.max(2, (pcm.length / 2) / bars.length * 2);
+            for (int i = 0; i < bars.length; i++) {
+                int idx = i * step;
+                if (idx + 1 < pcm.length) {
+                    short s = (short) ((pcm[idx] & 0xFF) | (pcm[idx + 1] << 8));
+                    float level = Math.min(1f, Math.abs(s) / 14000f);
+                    if (level > bars[i]) bars[i] = level;
+                }
+            }
+        }
+
+        void reset() {
+            for (int i = 0; i < bars.length; i++) bars[i] = 0f;
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth();
+            int h = getHeight();
+            g2.setColor(new Color(16, 19, 30));
+            g2.fill(new RoundRectangle2D.Float(0, 0, w, h, 16, 16));
+
+            int barW = Math.max(6, (w - 40) / bars.length - 4);
+            int startX = (w - (bars.length * (barW + 4))) / 2;
+            for (int i = 0; i < bars.length; i++) {
+                int barH = Math.max(6, (int) (bars[i] * (h - 28)));
+                int x = startX + i * (barW + 4);
+                int y = (h - barH) / 2;
+                GradientPaint gp = new GradientPaint(x, y, ACCENT_PINK, x, y + barH, ACCENT_CYAN);
+                g2.setPaint(gp);
+                g2.fill(new RoundRectangle2D.Float(x, y, barW, barH, 6, 6));
+            }
+            g2.dispose();
+        }
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (Exception ignored) {
+            }
+            new KaraokeClientUI().setVisible(true);
+        });
+    }
+}
