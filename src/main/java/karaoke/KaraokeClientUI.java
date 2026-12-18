@@ -13,7 +13,12 @@ import java.awt.geom.RoundRectangle2D;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -57,6 +62,7 @@ public class KaraokeClientUI extends JFrame {
     private final NeonButton pauseBtn = new NeonButton("⏸ Pause", BG_CARD_ALT);
     private final NeonButton resumeBtn = new NeonButton("▶ Resume", BG_CARD_ALT);
     private final NeonButton stopBtn = new NeonButton("⏹ Stop", ACCENT_RED);
+    private final NeonButton recordBtn = new NeonButton("⏺ Record", BG_CARD_ALT);
     private final NeonButton micBtn = new NeonButton("🎙 Mic: ON", ACCENT_GREEN);
     private final JSlider musicSlider = new JSlider(0, 100, 80);
     private final JLabel musicValueLabel = new JLabel("80%");
@@ -71,9 +77,15 @@ public class KaraokeClientUI extends JFrame {
     private SourceDataLine speaker;
 
     private short clientId = -1;
+    private volatile String currentHost;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
     private final JitterBuffer jitterBuffer = new JitterBuffer();
+    private volatile byte[] localMusicPcm;
+    private volatile int localSongIdx = -1;
+    private volatile int localPosBytes = 0;
+    private final AtomicBoolean localPlaying = new AtomicBoolean(false);
+    private volatile WavRecorder recorder;
     private volatile float musicVolume = 0.8f;
     private volatile float vocalVolume = 0.8f;
 
@@ -214,6 +226,7 @@ public class KaraokeClientUI extends JFrame {
         playbackControls.add(pauseBtn);
         playbackControls.add(resumeBtn);
         playbackControls.add(stopBtn);
+        playbackControls.add(recordBtn);
         bottomBar.add(playbackControls, BorderLayout.WEST);
 
         JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
@@ -241,8 +254,10 @@ public class KaraokeClientUI extends JFrame {
 
     private void initListeners() {
         connectBtn.addActionListener(e -> {
-            if (connected.get()) disconnect();
-            else connect();
+            if (connected.get())
+                disconnect();
+            else
+                connect();
         });
 
         refreshSongsBtn.addActionListener(e -> sendCommand("SONGS"));
@@ -250,13 +265,15 @@ public class KaraokeClientUI extends JFrame {
         songsList.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
-                if (e.getClickCount() == 2 && connected.get()) pickSelectedSong();
+                if (e.getClickCount() == 2 && connected.get())
+                    pickSelectedSong();
             }
         });
 
         pauseBtn.addActionListener(e -> sendCommand("PAUSE"));
         resumeBtn.addActionListener(e -> sendCommand("RESUME"));
         stopBtn.addActionListener(e -> sendCommand("STOP"));
+        recordBtn.addActionListener(e -> toggleRecord());
 
         micBtn.addActionListener(e -> {
             if (mic == null) {
@@ -303,8 +320,10 @@ public class KaraokeClientUI extends JFrame {
     private void connect() {
         String host = hostField.getText().trim();
         String name = nameField.getText().trim();
-        if (host.isEmpty()) host = "127.0.0.1";
-        if (name.isEmpty()) name = "Singer";
+        if (host.isEmpty())
+            host = "127.0.0.1";
+        if (name.isEmpty())
+            name = "Singer";
 
         connectBtn.setEnabled(false);
         statusDot.setForeground(Color.ORANGE);
@@ -327,6 +346,10 @@ public class KaraokeClientUI extends JFrame {
                     throw new IOException("Server rejected join: " + resp);
                 }
                 clientId = Short.parseShort(resp.substring(7).trim());
+                currentHost = finalHost;
+                localPlaying.set(false);
+                localMusicPcm = null;
+                localSongIdx = -1;
 
                 udp = new DatagramSocket();
                 serverAddr = InetAddress.getByName(finalHost);
@@ -398,15 +421,42 @@ public class KaraokeClientUI extends JFrame {
         udpRx.start();
 
         Thread playback = new Thread(() -> {
+            long next = System.nanoTime();
             try {
                 while (connected.get() && speaker != null) {
-                    byte[] pcm = jitterBuffer.poll();
-                    if (pcm != null) {
-                        byte[] scaled = scaleVolume(pcm, vocalVolume);
-                        speaker.write(scaled, 0, scaled.length);
-                        visualizer.pushAudio(scaled);
+                    byte[] musicFrame = null;
+                    byte[] pcm = localMusicPcm;
+                    if (localPlaying.get() && pcm != null) {
+                        int pos = localPosBytes;
+                        if (pos < pcm.length) {
+                            int end = Math.min(pos + AudioConfig.FRAME_BYTES, pcm.length);
+                            musicFrame = Arrays.copyOfRange(pcm, pos, pos + AudioConfig.FRAME_BYTES);
+                            localPosBytes = end;
+                        } else {
+                            localPlaying.set(false);
+                        }
                     }
-                    Thread.sleep(AudioConfig.FRAME_MS);
+                    byte[] voiceFrame = jitterBuffer.poll();
+                    if (musicFrame != null || voiceFrame != null) {
+                        byte[] mixed = AudioConfig.mixAndScale(
+                                musicFrame, Math.round(musicVolume * 100),
+                                voiceFrame, Math.round(vocalVolume * 100));
+                        speaker.write(mixed, 0, mixed.length);
+                        visualizer.pushAudio(mixed);
+                        WavRecorder rec = recorder;
+                        if (rec != null) {
+                            try {
+                                rec.writeFrame(mixed);
+                            } catch (IOException ignored) { }
+                        }
+                    }
+                    next += AudioConfig.FRAME_MS * 1_000_000L;
+                    long wait = next - System.nanoTime();
+                    if (wait > 0) {
+                        Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
+                    } else if (wait < -AudioConfig.FRAME_MS * 5_000_000L) {
+                        next = System.nanoTime();
+                    }
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -425,10 +475,12 @@ public class KaraokeClientUI extends JFrame {
                         int n = 0;
                         while (n < frame.length) {
                             int r = mic.read(frame, n, frame.length - n);
-                            if (r <= 0) break;
+                            if (r <= 0)
+                                break;
                             n += r;
                         }
-                        if (n < frame.length) break;
+                        if (n < frame.length)
+                            break;
                         if (micOn.get()) {
                             byte[] data = new AudioPacket(clientId, seq++,
                                     (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
@@ -486,12 +538,40 @@ public class KaraokeClientUI extends JFrame {
                     usersModel.addElement("👤  " + u);
                 }
             }
+        } else if (line.startsWith("LOAD ")) {
+            String[] p = line.substring(5).split("\\s+", 3);
+            int songIdx = Integer.parseInt(p[0]);
+            int size = Integer.parseInt(p[1]);
+            String title = p.length > 2 ? p[2] : "";
+            localPlaying.set(false);
+            nowPlayingTitle.setText("⏳ " + title);
+            nowPlayingSub.setText("Preloading backing track...");
+            appendLog("⏳ Preloading: " + title);
+            new Thread(() -> {
+                try {
+                    localMusicPcm = AudioConfig.downloadSongPcm(currentHost, songIdx, size);
+                    localSongIdx = songIdx;
+                    sendCommand("READY " + songIdx);
+                } catch (IOException ex) {
+                    SwingUtilities.invokeLater(() -> appendLog("Failed to preload song: " + ex.getMessage()));
+                }
+            }, "ui-song-preload").start();
+        } else if (line.startsWith("START ")) {
+            String[] p = line.substring(6).split("\\s+");
+            int songIdx = Integer.parseInt(p[0]);
+            int offsetMs = p.length > 1 ? Integer.parseInt(p[1]) : 0;
+            if (localSongIdx == songIdx && localMusicPcm != null) {
+                localPosBytes = offsetMs * AudioConfig.BYTES_PER_MS;
+                localPlaying.set(true);
+            }
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
+            if (song.equals("(none)")) localPlaying.set(false);
             nowPlayingTitle.setText(song.equals("(none)") ? "READY TO SING" : "♪ " + song);
             nowPlayingSub.setText(song.equals("(none)") ? "Select a song from the library" : "Now Playing • Live Mix");
             appendLog("▶ Now playing: " + song);
         } else if (line.startsWith("PAUSED ")) {
+            localPlaying.set(false);
             String song = line.substring(7);
             nowPlayingTitle.setText("⏸ " + song);
             nowPlayingSub.setText("Paused");
@@ -521,9 +601,48 @@ public class KaraokeClientUI extends JFrame {
         }
     }
 
+    private void toggleRecord() {
+        if (recorder == null) {
+            try {
+                String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+                Path outPath = Paths.get("recordings", "karaoke_" + stamp + ".wav");
+                recorder = new WavRecorder(outPath);
+                recordBtn.setText("⏹ Recording");
+                recordBtn.setAccentColor(ACCENT_RED);
+                appendLog("⏺ Recording mix -> " + outPath.toAbsolutePath());
+            } catch (IOException ex) {
+                appendLog("Cannot start recording: " + ex.getMessage());
+            }
+        } else {
+            stopRecording();
+        }
+    }
+
+    private void stopRecording() {
+        WavRecorder rec = recorder;
+        recorder = null;
+        if (rec != null) {
+            try {
+                rec.close();
+                appendLog("✓ Saved recording: " + rec.getOutputPath().toAbsolutePath());
+            } catch (IOException ex) {
+                appendLog("Failed to save recording: " + ex.getMessage());
+            }
+        }
+        SwingUtilities.invokeLater(() -> {
+            recordBtn.setText("⏺ Record");
+            recordBtn.setAccentColor(BG_CARD_ALT);
+        });
+    }
+
     private void disconnect() {
+        stopRecording();
+        localPlaying.set(false);
+        localMusicPcm = null;
+        localSongIdx = -1;
         if (connected.compareAndSet(true, false)) {
-            if (out != null) out.println("LEAVE");
+            if (out != null)
+                out.println("LEAVE");
         }
         closeResources();
         SwingUtilities.invokeLater(() -> {
@@ -548,10 +667,26 @@ public class KaraokeClientUI extends JFrame {
     }
 
     private void closeResources() {
-        try { if (mic != null) mic.close(); } catch (Exception ignored) {}
-        try { if (speaker != null) speaker.close(); } catch (Exception ignored) {}
-        try { if (udp != null) udp.close(); } catch (Exception ignored) {}
-        try { if (tcp != null) tcp.close(); } catch (Exception ignored) {}
+        try {
+            if (mic != null)
+                mic.close();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (speaker != null)
+                speaker.close();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (udp != null)
+                udp.close();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (tcp != null)
+                tcp.close();
+        } catch (Exception ignored) {
+        }
         mic = null;
         speaker = null;
         udp = null;
@@ -565,6 +700,7 @@ public class KaraokeClientUI extends JFrame {
         pauseBtn.setEnabled(enabled);
         resumeBtn.setEnabled(enabled);
         stopBtn.setEnabled(enabled);
+        recordBtn.setEnabled(enabled);
         micBtn.setEnabled(enabled);
         musicSlider.setEnabled(enabled);
         vocalSlider.setEnabled(enabled);
@@ -588,13 +724,16 @@ public class KaraokeClientUI extends JFrame {
     }
 
     private static byte[] scaleVolume(byte[] pcm, float gain) {
-        if (gain >= 0.99f) return pcm;
+        if (gain >= 0.99f)
+            return pcm;
         byte[] out = new byte[pcm.length];
         for (int i = 0; i < pcm.length; i += 2) {
             short s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
             int scaled = Math.round(s * gain);
-            if (scaled > 32767) scaled = 32767;
-            else if (scaled < -32768) scaled = -32768;
+            if (scaled > 32767)
+                scaled = 32767;
+            else if (scaled < -32768)
+                scaled = -32768;
             out[i] = (byte) (scaled & 0xFF);
             out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
         }
@@ -703,8 +842,17 @@ public class KaraokeClientUI extends JFrame {
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             setBorder(new EmptyBorder(8, 16, 8, 16));
             addMouseListener(new MouseAdapter() {
-                @Override public void mouseEntered(MouseEvent e) { hovered = true; repaint(); }
-                @Override public void mouseExited(MouseEvent e) { hovered = false; repaint(); }
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hovered = true;
+                    repaint();
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    hovered = false;
+                    repaint();
+                }
             });
         }
 
@@ -746,13 +894,15 @@ public class KaraokeClientUI extends JFrame {
                 if (idx + 1 < pcm.length) {
                     short s = (short) ((pcm[idx] & 0xFF) | (pcm[idx + 1] << 8));
                     float level = Math.min(1f, Math.abs(s) / 14000f);
-                    if (level > bars[i]) bars[i] = level;
+                    if (level > bars[i])
+                        bars[i] = level;
                 }
             }
         }
 
         void reset() {
-            for (int i = 0; i < bars.length; i++) bars[i] = 0f;
+            for (int i = 0; i < bars.length; i++)
+                bars[i] = 0f;
             repaint();
         }
 
