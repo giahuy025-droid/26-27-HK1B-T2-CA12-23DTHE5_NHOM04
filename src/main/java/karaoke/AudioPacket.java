@@ -2,36 +2,48 @@ package karaoke;
 
 import java.nio.ByteBuffer;
 
-// Gói UDP: [userId:2][seq:4][timestampMs:4][payload PCM]. */
+/**
+ * Gói UDP: [roomId:2][userId:2][token:4][seq:4][timestampMs:4][payload PCM].
+ */
 public final class AudioPacket {
-    public static final int HEADER = 10;
+    public static final int HEADER = 16;
 
+    public final short roomId;
     public final short userId;
+    public final int token;
     public final int seq;
     public final int timestamp;
     public final byte[] payload;
 
-    public AudioPacket(short userId, int seq, int timestamp, byte[] payload) {
+    public AudioPacket(short roomId, short userId, int token, int seq, int timestamp, byte[] payload) {
+        this.roomId = roomId;
         this.userId = userId;
+        this.token = token;
         this.seq = seq;
         this.timestamp = timestamp;
-        this.payload = payload;
+        this.payload = payload != null ? payload : new byte[0];
+    }
+
+    public AudioPacket(short userId, int seq, int timestamp, byte[] payload) {
+        this(Protocol.DEFAULT_ROOM_ID, userId, 0, seq, timestamp, payload);
     }
 
     public byte[] toBytes() {
         ByteBuffer b = ByteBuffer.allocate(HEADER + payload.length);
-        b.putShort(userId).putInt(seq).putInt(timestamp).put(payload);
+        b.putShort(roomId).putShort(userId).putInt(token).putInt(seq).putInt(timestamp).put(payload);
         return b.array();
     }
 
     public static AudioPacket parse(byte[] data, int len) {
-        if (len < HEADER) return null;
+        if (data == null || len < HEADER || len > data.length) return null;
         ByteBuffer b = ByteBuffer.wrap(data, 0, len);
+        short rid = b.getShort();
         short uid = b.getShort();
+        int tok = b.getInt();
         int seq = b.getInt();
         int ts = b.getInt();
         byte[] pcm = new byte[len - HEADER];
         b.get(pcm);
-        return new AudioPacket(uid, seq, ts, pcm);
+        return new AudioPacket(rid, uid, tok, seq, ts, pcm);
     }
 }
