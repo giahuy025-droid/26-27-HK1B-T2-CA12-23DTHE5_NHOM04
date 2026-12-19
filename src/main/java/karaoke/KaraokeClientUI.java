@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -54,6 +55,8 @@ public class KaraokeClientUI extends JFrame {
     private final JLabel nowPlayingTitle = new JLabel("READY TO SING", SwingConstants.CENTER);
     private final JLabel nowPlayingSub = new JLabel("Select a song from the library to start", SwingConstants.CENTER);
     private final JLabel netStatsLabel = new JLabel("Loss: 0.0%  |  Jitter: 0 ms  |  Buffer: 0", SwingConstants.CENTER);
+    private final JLabel lyricCurrentLabel = new JLabel("♪  Lyrics will appear here (.lrc)  ♪", SwingConstants.CENTER);
+    private final JLabel lyricNextLabel = new JLabel("", SwingConstants.CENTER);
     private final VisualizerPanel visualizer = new VisualizerPanel();
     private final JTextArea logArea = new JTextArea();
 
@@ -81,6 +84,10 @@ public class KaraokeClientUI extends JFrame {
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
     private final JitterBuffer jitterBuffer = new JitterBuffer();
+    private volatile List<LrcParser.LrcLine> currentLyrics = Collections.emptyList();
+    private volatile long songStartMs = 0;
+    private volatile long pausedElapsedMs = 0;
+    private volatile boolean songPaused = false;
     private volatile byte[] localMusicPcm;
     private volatile int localSongIdx = -1;
     private volatile int localPosBytes = 0;
@@ -198,8 +205,24 @@ public class KaraokeClientUI extends JFrame {
 
         JPanel centerContent = new JPanel(new BorderLayout(0, 12));
         centerContent.setOpaque(false);
-        visualizer.setPreferredSize(new Dimension(0, 140));
-        centerContent.add(visualizer, BorderLayout.NORTH);
+
+        JPanel topStage = new JPanel(new BorderLayout(0, 8));
+        topStage.setOpaque(false);
+        visualizer.setPreferredSize(new Dimension(0, 110));
+        topStage.add(visualizer, BorderLayout.NORTH);
+
+        RoundedPanel lyricsBox = new RoundedPanel(14, new Color(16, 19, 30));
+        lyricsBox.setLayout(new GridLayout(2, 1, 0, 4));
+        lyricsBox.setBorder(new EmptyBorder(10, 14, 10, 14));
+        lyricCurrentLabel.setFont(new Font("Segoe UI", Font.BOLD, 17));
+        lyricCurrentLabel.setForeground(ACCENT_CYAN);
+        lyricNextLabel.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        lyricNextLabel.setForeground(TEXT_MUTED);
+        lyricsBox.add(lyricCurrentLabel);
+        lyricsBox.add(lyricNextLabel);
+        topStage.add(lyricsBox, BorderLayout.CENTER);
+
+        centerContent.add(topStage, BorderLayout.NORTH);
 
         logArea.setEditable(false);
         logArea.setFont(new Font("Consolas", Font.PLAIN, 13));
@@ -306,6 +329,12 @@ public class KaraokeClientUI extends JFrame {
                 System.exit(0);
             }
         });
+
+        new Timer(100, e -> {
+            if (connected.get()) {
+                updateLyricsDisplay();
+            }
+        }).start();
 
         new Timer(500, e -> {
             if (connected.get()) {
@@ -566,7 +595,12 @@ public class KaraokeClientUI extends JFrame {
             }
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
-            if (song.equals("(none)")) localPlaying.set(false);
+            if (song.equals("(none)")) {
+                localPlaying.set(false);
+                clearLyrics();
+            } else {
+                loadLyricsForSong(song);
+            }
             nowPlayingTitle.setText(song.equals("(none)") ? "READY TO SING" : "♪ " + song);
             nowPlayingSub.setText(song.equals("(none)") ? "Select a song from the library" : "Now Playing • Live Mix");
             appendLog("▶ Now playing: " + song);
@@ -575,11 +609,19 @@ public class KaraokeClientUI extends JFrame {
             String song = line.substring(7);
             nowPlayingTitle.setText("⏸ " + song);
             nowPlayingSub.setText("Paused");
+            if (!songPaused) {
+                pausedElapsedMs = System.currentTimeMillis() - songStartMs;
+                songPaused = true;
+            }
             appendLog("⏸ Paused: " + song);
         } else if (line.startsWith("RESUMED ")) {
             String song = line.substring(8);
             nowPlayingTitle.setText("♪ " + song);
             nowPlayingSub.setText("Now Playing • Live Mix");
+            if (songPaused) {
+                songStartMs = System.currentTimeMillis() - pausedElapsedMs;
+                songPaused = false;
+            }
             appendLog("▶ Resumed: " + song);
         } else {
             appendLog(line);
@@ -709,6 +751,44 @@ public class KaraokeClientUI extends JFrame {
     private void appendLog(String text) {
         logArea.append(text + "\n");
         logArea.setCaretPosition(logArea.getDocument().getLength());
+    }
+
+    private void loadLyricsForSong(String songName) {
+        try {
+            Path lrcPath = Paths.get("songs", songName + ".lrc");
+            List<LrcParser.LrcLine> parsed = LrcParser.parse(lrcPath);
+            currentLyrics = parsed;
+            songStartMs = System.currentTimeMillis();
+            pausedElapsedMs = 0;
+            songPaused = false;
+            if (parsed.isEmpty()) {
+                lyricCurrentLabel.setText("♪  " + songName + "  ♪");
+                lyricNextLabel.setText("(No .lrc file found in songs/" + songName + ".lrc)");
+            } else {
+                lyricCurrentLabel.setText(parsed.get(0).text);
+                lyricNextLabel.setText(parsed.size() > 1 ? parsed.get(1).text : "");
+            }
+        } catch (IOException e) {
+            clearLyrics();
+        }
+    }
+
+    private void clearLyrics() {
+        currentLyrics = Collections.emptyList();
+        songPaused = false;
+        lyricCurrentLabel.setText("♪  Lyrics will appear here (.lrc)  ♪");
+        lyricNextLabel.setText("");
+    }
+
+    private void updateLyricsDisplay() {
+        List<LrcParser.LrcLine> lines = currentLyrics;
+        if (lines.isEmpty() || songPaused) return;
+        long elapsed = System.currentTimeMillis() - songStartMs;
+        int idx = LrcParser.getLineIndexAt(lines, elapsed);
+        if (idx >= 0) {
+            lyricCurrentLabel.setText(lines.get(idx).text);
+            lyricNextLabel.setText(idx + 1 < lines.size() ? lines.get(idx + 1).text : "");
+        }
     }
 
     private static TargetDataLine openMic() {
