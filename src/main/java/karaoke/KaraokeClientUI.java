@@ -38,8 +38,12 @@ public class KaraokeClientUI extends JFrame {
     private static final Color TEXT_PRIMARY = new Color(242, 244, 255);
     private static final Color TEXT_MUTED = new Color(148, 158, 184);
 
-    private final JTextField hostField = createStyledField("127.0.0.1", 11);
-    private final JTextField nameField = createStyledField("Singer", 9);
+    private final JTextField hostField = createStyledField("127.0.0.1", 10);
+    private final JTextField nameField = createStyledField("Singer", 8);
+    private final JTextField roomField = createStyledField("default", 8);
+    private final JPasswordField passField = createStyledPasswordField(6);
+    private final NeonButton roomsBtn = new NeonButton("Rooms", BG_CARD_ALT);
+    private final NeonButton createRoomBtn = new NeonButton("Create", ACCENT_CYAN);
     private final NeonButton connectBtn = new NeonButton("CONNECT", ACCENT_PINK);
     private final JLabel statusDot = new JLabel("●");
     private final JLabel statusLabel = new JLabel("Offline");
@@ -77,6 +81,8 @@ public class KaraokeClientUI extends JFrame {
     private SourceDataLine speaker;
 
     private short clientId = -1;
+    private volatile int sessionToken = 0;
+    private volatile String currentRoom = "default";
     private volatile String currentHost;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
@@ -126,19 +132,33 @@ public class KaraokeClientUI extends JFrame {
         brand.setForeground(ACCENT_PINK);
         topBar.add(brand, BorderLayout.WEST);
 
-        JPanel connForm = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
-        connForm.setOpaque(false);
-        connForm.add(createMutedLabel("Server"));
-        connForm.add(hostField);
-        connForm.add(createMutedLabel("Name"));
-        connForm.add(nameField);
-        connForm.add(connectBtn);
+        JPanel connRow1 = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        connRow1.setOpaque(false);
+        connRow1.add(createMutedLabel("Server"));
+        connRow1.add(hostField);
+        connRow1.add(createMutedLabel("Name"));
+        connRow1.add(nameField);
         statusDot.setForeground(ACCENT_RED);
         statusDot.setFont(new Font("Segoe UI", Font.PLAIN, 14));
         statusLabel.setForeground(TEXT_MUTED);
         statusLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        connForm.add(statusDot);
-        connForm.add(statusLabel);
+        connRow1.add(statusDot);
+        connRow1.add(statusLabel);
+
+        JPanel connRow2 = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        connRow2.setOpaque(false);
+        connRow2.add(createMutedLabel("Room"));
+        connRow2.add(roomField);
+        connRow2.add(createMutedLabel("Pass"));
+        connRow2.add(passField);
+        connRow2.add(roomsBtn);
+        connRow2.add(createRoomBtn);
+        connRow2.add(connectBtn);
+
+        JPanel connForm = new JPanel(new GridLayout(2, 1, 0, 6));
+        connForm.setOpaque(false);
+        connForm.add(connRow1);
+        connForm.add(connRow2);
         topBar.add(connForm, BorderLayout.EAST);
         root.add(topBar, BorderLayout.NORTH);
 
@@ -253,11 +273,13 @@ public class KaraokeClientUI extends JFrame {
     }
 
     private void initListeners() {
+        roomsBtn.addActionListener(e -> fetchRooms());
+        createRoomBtn.addActionListener(e -> connect(true));
         connectBtn.addActionListener(e -> {
             if (connected.get())
                 disconnect();
             else
-                connect();
+                connect(false);
         });
 
         refreshSongsBtn.addActionListener(e -> sendCommand("SONGS"));
@@ -317,20 +339,78 @@ public class KaraokeClientUI extends JFrame {
         }).start();
     }
 
-    private void connect() {
+    private void fetchRooms() {
+        String host = hostField.getText().trim();
+        if (host.isEmpty()) host = "127.0.0.1";
+        final String targetHost = host;
+        if (connected.get()) {
+            sendCommand("ROOMS");
+            return;
+        }
+        new Thread(() -> {
+            try (Socket s = new Socket(targetHost, Protocol.TCP_PORT);
+                 BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                 PrintWriter o = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                o.println("ROOMS");
+                String resp = in.readLine();
+                SwingUtilities.invokeLater(() -> {
+                    if (resp != null && resp.startsWith("ROOMLIST ")) {
+                        showRoomListDialog(resp.substring(9).trim());
+                    } else {
+                        appendLog("Rooms response: " + resp);
+                    }
+                });
+            } catch (IOException ex) {
+                SwingUtilities.invokeLater(() -> appendLog("Cannot fetch rooms: " + ex.getMessage()));
+            }
+        }, "ui-rooms-fetch").start();
+    }
+
+    private void showRoomListDialog(String raw) {
+        if (raw.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No active rooms.", "Rooms", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (String item : raw.split(";")) {
+            String[] p = item.split("\\|");
+            if (p.length >= 3) {
+                names.add(p[0]);
+                labels.add(p[0] + "  (" + p[1] + " users)" + ("1".equals(p[2]) ? "  [LOCKED]" : ""));
+            }
+        }
+        if (labels.isEmpty()) return;
+        Object choice = JOptionPane.showInputDialog(this, "Select a room:", "Rooms",
+                JOptionPane.PLAIN_MESSAGE, null, labels.toArray(), labels.get(0));
+        if (choice != null) {
+            int idx = labels.indexOf(choice);
+            if (idx >= 0 && !connected.get()) {
+                roomField.setText(names.get(idx));
+            }
+        }
+    }
+
+    private void connect(boolean createFirst) {
         String host = hostField.getText().trim();
         String name = nameField.getText().trim();
-        if (host.isEmpty())
-            host = "127.0.0.1";
-        if (name.isEmpty())
-            name = "Singer";
+        String room = roomField.getText().trim();
+        String pass = new String(passField.getPassword()).trim();
+        if (host.isEmpty()) host = "127.0.0.1";
+        if (name.isEmpty()) name = "Singer";
+        if (room.isEmpty()) room = "default";
+        name = name.replaceAll("\\s+", "_");
+        room = room.replaceAll("\\s+", "_");
 
         connectBtn.setEnabled(false);
+        createRoomBtn.setEnabled(false);
         statusDot.setForeground(Color.ORANGE);
-        statusLabel.setText("Connecting...");
+        statusLabel.setText(createFirst ? "Creating room..." : "Connecting...");
 
         final String finalHost = host;
         final String finalName = name;
+        final String finalRoom = room;
+        final String finalPass = pass;
 
         new Thread(() -> {
             try {
@@ -340,12 +420,25 @@ public class KaraokeClientUI extends JFrame {
                 out = new PrintWriter(
                         new OutputStreamWriter(tcp.getOutputStream(), StandardCharsets.UTF_8), true);
 
-                out.println("JOIN " + finalName);
+                if (createFirst) {
+                    out.println(finalPass.isEmpty() ? ("CREATE " + finalRoom) : ("CREATE " + finalRoom + " " + finalPass));
+                    String createResp = in.readLine();
+                    if (createResp == null || !createResp.startsWith("CREATED ")) {
+                        throw new IOException("Cannot create room: " + createResp);
+                    }
+                }
+
+                out.println(finalPass.isEmpty()
+                        ? ("JOIN " + finalRoom + " " + finalName)
+                        : ("JOIN " + finalRoom + " " + finalName + " " + finalPass));
                 String resp = in.readLine();
                 if (resp == null || !resp.startsWith("JOINED ")) {
                     throw new IOException("Server rejected join: " + resp);
                 }
-                clientId = Short.parseShort(resp.substring(7).trim());
+                String[] jp = resp.substring(7).trim().split("\\s+");
+                clientId = Short.parseShort(jp[0]);
+                sessionToken = jp.length > 1 ? Integer.parseInt(jp[1]) : 0;
+                currentRoom = jp.length > 2 ? jp[2] : finalRoom;
                 currentHost = finalHost;
                 localPlaying.set(false);
                 localMusicPcm = null;
@@ -353,7 +446,7 @@ public class KaraokeClientUI extends JFrame {
 
                 udp = new DatagramSocket();
                 serverAddr = InetAddress.getByName(finalHost);
-                byte[] reg = new AudioPacket(clientId, 0, 0, new byte[0]).toBytes();
+                byte[] reg = new AudioPacket(clientId, sessionToken, 0, 0, new byte[0]).toBytes();
                 udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
 
                 speaker = AudioSystem.getSourceDataLine(AudioConfig.format());
@@ -365,13 +458,16 @@ public class KaraokeClientUI extends JFrame {
 
                 SwingUtilities.invokeLater(() -> {
                     statusDot.setForeground(ACCENT_GREEN);
-                    statusLabel.setText("Online • ID " + clientId);
+                    statusLabel.setText(currentRoom + " • ID " + clientId);
                     statusLabel.setForeground(ACCENT_GREEN);
                     connectBtn.setText("DISCONNECT");
                     connectBtn.setAccentColor(ACCENT_RED);
                     connectBtn.setEnabled(true);
                     hostField.setEnabled(false);
                     nameField.setEnabled(false);
+                    roomField.setEnabled(false);
+                    passField.setEnabled(false);
+                    createRoomBtn.setEnabled(false);
                     setControlsEnabled(true);
                     if (mic == null) {
                         micBtn.setText("No Mic");
@@ -381,7 +477,7 @@ public class KaraokeClientUI extends JFrame {
                         micBtn.setText("🎙 Mic: ON");
                         micBtn.setAccentColor(ACCENT_GREEN);
                     }
-                    appendLog("✓ Joined room as " + finalName + " (ID=" + clientId + ")");
+                    appendLog("✓ Joined room '" + currentRoom + "' as " + finalName + " (ID=" + clientId + ")");
                 });
 
                 startAudioThreads();
@@ -393,6 +489,7 @@ public class KaraokeClientUI extends JFrame {
                             "Connection failed: " + ex.getMessage(),
                             "Error", JOptionPane.ERROR_MESSAGE);
                     connectBtn.setEnabled(true);
+                    createRoomBtn.setEnabled(true);
                     statusDot.setForeground(ACCENT_RED);
                     statusLabel.setText("Offline");
                     statusLabel.setForeground(TEXT_MUTED);
@@ -482,7 +579,7 @@ public class KaraokeClientUI extends JFrame {
                         if (n < frame.length)
                             break;
                         if (micOn.get()) {
-                            byte[] data = new AudioPacket(clientId, seq++,
+                            byte[] data = new AudioPacket(clientId, sessionToken, seq++,
                                     (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
                             udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
                         }
@@ -514,7 +611,9 @@ public class KaraokeClientUI extends JFrame {
     }
 
     private void handleServerMessage(String line) {
-        if (line.startsWith("SONGLIST ")) {
+        if (line.startsWith("ROOMLIST ")) {
+            showRoomListDialog(line.substring(9).trim());
+        } else if (line.startsWith("SONGLIST ")) {
             songsModel.clear();
             songIds.clear();
             String raw = line.substring(9).trim();
@@ -549,7 +648,7 @@ public class KaraokeClientUI extends JFrame {
             appendLog("⏳ Preloading: " + title);
             new Thread(() -> {
                 try {
-                    localMusicPcm = AudioConfig.downloadSongPcm(currentHost, songIdx, size);
+                    localMusicPcm = AudioConfig.downloadSongPcm(currentHost, currentRoom, songIdx, size);
                     localSongIdx = songIdx;
                     sendCommand("READY " + songIdx);
                 } catch (IOException ex) {
@@ -654,6 +753,10 @@ public class KaraokeClientUI extends JFrame {
             connectBtn.setEnabled(true);
             hostField.setEnabled(true);
             nameField.setEnabled(true);
+            roomField.setEnabled(true);
+            passField.setEnabled(true);
+            createRoomBtn.setEnabled(true);
+            sessionToken = 0;
             setControlsEnabled(false);
             usersModel.clear();
             songsModel.clear();
@@ -743,6 +846,18 @@ public class KaraokeClientUI extends JFrame {
     // --- UI Helpers ---
     private static JTextField createStyledField(String text, int cols) {
         JTextField f = new JTextField(text, cols);
+        f.setBackground(BG_CARD_ALT);
+        f.setForeground(TEXT_PRIMARY);
+        f.setCaretColor(ACCENT_CYAN);
+        f.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        f.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(55, 62, 92)),
+                new EmptyBorder(5, 8, 5, 8)));
+        return f;
+    }
+
+    private static JPasswordField createStyledPasswordField(int cols) {
+        JPasswordField f = new JPasswordField(cols);
         f.setBackground(BG_CARD_ALT);
         f.setForeground(TEXT_PRIMARY);
         f.setCaretColor(ACCENT_CYAN);

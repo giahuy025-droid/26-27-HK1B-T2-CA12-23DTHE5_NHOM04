@@ -14,24 +14,29 @@ public class KaraokeClient {
     public static void main(String[] args) throws Exception {
         String host = args.length > 0 ? args[0] : "127.0.0.1";
         String name = args.length > 1 ? args[1] : "User";
+        String room = args.length > 2 ? args[2] : "default";
+        String password = args.length > 3 ? args[3] : "";
 
         Socket tcp = new Socket(host, Protocol.TCP_PORT);
         BufferedReader in = new BufferedReader(new InputStreamReader(tcp.getInputStream(), StandardCharsets.UTF_8));
         PrintWriter out = new PrintWriter(new OutputStreamWriter(tcp.getOutputStream(), StandardCharsets.UTF_8), true);
 
-        out.println("JOIN " + name);
+        out.println(password.isEmpty() ? ("JOIN " + room + " " + name) : ("JOIN " + room + " " + name + " " + password));
         String resp = in.readLine();
         if (resp == null || !resp.startsWith("JOINED ")) {
             System.out.println("Failed to join room: " + resp);
             return;
         }
-        short id = Short.parseShort(resp.substring(7).trim());
-        System.out.println("Joined room, id = " + id);
+        String[] jp = resp.substring(7).trim().split("\\s+");
+        short id = Short.parseShort(jp[0]);
+        int token = jp.length > 1 ? Integer.parseInt(jp[1]) : 0;
+        String joinedRoom = jp.length > 2 ? jp[2] : room;
+        System.out.println("Joined room '" + joinedRoom + "', id = " + id);
 
-        // Đăng ký địa chỉ UDP với server
+        // Đăng ký địa chỉ UDP kèm token xác thực với server
         DatagramSocket udp = new DatagramSocket();
         InetAddress serverAddr = InetAddress.getByName(host);
-        byte[] reg = new AudioPacket(id, 0, 0, new byte[0]).toBytes();
+        byte[] reg = new AudioPacket(id, token, 0, 0, new byte[0]).toBytes();
         udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
 
         // Hàng đợi giọng hát nhận từ UDP và luồng phát đồng bộ nhạc nền + giọng hát mỗi 20 ms
@@ -119,7 +124,7 @@ public class KaraokeClient {
                         }
                         if (n < frame.length) break;
                         if (micOn.get()) {
-                            byte[] data = new AudioPacket(id, seq++, (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
+                            byte[] data = new AudioPacket(id, token, seq++, (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
                             udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
                         }
                     }
@@ -134,7 +139,21 @@ public class KaraokeClient {
             try {
                 String line;
                 while ((line = in.readLine()) != null) {
-                    if (line.startsWith("SONGLIST ")) {
+                    if (line.startsWith("ROOMLIST ")) {
+                        String list = line.substring(9).trim();
+                        if (list.isEmpty()) {
+                            System.out.println("(no rooms)");
+                        } else {
+                            System.out.println("Rooms:");
+                            for (String item : list.split(";")) {
+                                String[] rp = item.split("\\|");
+                                if (rp.length >= 3) {
+                                    String lock = "1".equals(rp[2]) ? " [LOCKED]" : "";
+                                    System.out.println("  - " + rp[0] + " (" + rp[1] + " users)" + lock);
+                                }
+                            }
+                        }
+                    } else if (line.startsWith("SONGLIST ")) {
                         String list = line.substring(9);
                         System.out.println(list.isEmpty() ? "(no songs available)" : "Song list:\n  " + list.replace("|", ". ").replace(";", "\n  "));
                     } else if (line.startsWith("USERS ")) {
@@ -148,7 +167,7 @@ public class KaraokeClient {
                         localPlaying.set(false);
                         new Thread(() -> {
                             try {
-                                localMusic[0] = AudioConfig.downloadSongPcm(host, songIdx, size);
+                                localMusic[0] = AudioConfig.downloadSongPcm(host, joinedRoom, songIdx, size);
                                 localSongIdx[0] = songIdx;
                                 out.println("READY " + songIdx);
                             } catch (IOException ex) {
@@ -182,7 +201,7 @@ public class KaraokeClient {
         tx.setDaemon(true);
         tx.start();
 
-        System.out.println("Commands: songs | pick <num> | pause | resume | stop | mic | quit");
+        System.out.println("Commands: rooms | create <room> [pass] | songs | pick <num> | pause | resume | stop | mic | quit");
         Scanner sc = new Scanner(System.in);
         while (sc.hasNextLine()) {
             String cmd = sc.nextLine().trim();

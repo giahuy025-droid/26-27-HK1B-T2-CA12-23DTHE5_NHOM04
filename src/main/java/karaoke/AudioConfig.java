@@ -25,11 +25,16 @@ public final class AudioConfig {
         return new AudioFormat(SAMPLE_RATE, BITS, CHANNELS, true, false);
     }
 
-    /** Tải trước dữ liệu PCM chuẩn của bài hát từ Server qua cổng TCP FILE_PORT. */
+    /** Tải trước dữ liệu PCM chuẩn của bài hát từ Server qua cổng TCP FILE_PORT (phòng mặc định). */
     public static byte[] downloadSongPcm(String host, int songIdx, int expectedBytes) throws IOException {
+        return downloadSongPcm(host, "default", songIdx, expectedBytes);
+    }
+
+    /** Tải trước dữ liệu PCM chuẩn của bài hát từ một phòng cụ thể qua cổng TCP FILE_PORT. */
+    public static byte[] downloadSongPcm(String host, String room, int songIdx, int expectedBytes) throws IOException {
         try (Socket s = new Socket(host, Protocol.FILE_PORT)) {
             PrintWriter out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true);
-            out.println("GET " + songIdx);
+            out.println("GET " + room + " " + songIdx);
             InputStream in = s.getInputStream();
             ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(expectedBytes, 1024));
             byte[] buf = new byte[8192];
