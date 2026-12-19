@@ -594,9 +594,23 @@ public class KaraokeClientUI extends JFrame {
             String[] p = line.substring(6).split("\\s+");
             int songIdx = Integer.parseInt(p[0]);
             int offsetMs = p.length > 1 ? Integer.parseInt(p[1]) : 0;
+            long startEpochMs = p.length > 2 ? Long.parseLong(p[2]) : 0L;
             if (localSongIdx == songIdx && localMusicPcm != null) {
                 localPosBytes = offsetMs * AudioConfig.BYTES_PER_MS;
-                localPlaying.set(true);
+                long delay = startEpochMs - System.currentTimeMillis();
+                if (delay > 0 && delay < 5000) {
+                    Timer t = new Timer((int) delay, ev -> {
+                        if (localSongIdx == songIdx) {
+                            songStartMs = System.currentTimeMillis();
+                            localPlaying.set(true);
+                        }
+                    });
+                    t.setRepeats(false);
+                    t.start();
+                } else {
+                    songStartMs = System.currentTimeMillis();
+                    localPlaying.set(true);
+                }
             }
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
