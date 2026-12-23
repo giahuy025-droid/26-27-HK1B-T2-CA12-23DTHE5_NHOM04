@@ -11,6 +11,8 @@ import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -59,6 +61,7 @@ public class KaraokeServer {
         volatile int currentSongIdx = -1;
         volatile String currentSongTitle;
         volatile byte[] currentSongPcm;
+        volatile byte[] currentSongVideo;
         volatile String currentSongLyricsBase64;
         volatile String currentSongBgBase64;
         volatile boolean songLoading = false;
@@ -132,6 +135,7 @@ public class KaraokeServer {
             currentSongIdx = -1;
             currentSongTitle = null;
             currentSongPcm = null;
+            currentSongVideo = null;
             currentSongLyricsBase64 = null;
             currentSongBgBase64 = null;
             clearQueuePlayingFlags();
@@ -141,6 +145,11 @@ public class KaraokeServer {
     private final Map<Short, Member> members = new ConcurrentHashMap<>();
     private final Map<String, Room> rooms = new ConcurrentHashMap<>();
     private final List<Path> songs = new ArrayList<>();
+    private volatile int localSongCount = 0;
+    private volatile Path songsDir = Paths.get("songs");
+    private final Path onlineCacheDir = Paths.get("online_cache");
+    private final OnlineSongService onlineSongService = new OnlineSongService();
+    private final ExecutorService onlinePool = Executors.newFixedThreadPool(3);
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final SecureRandom random = new SecureRandom();
     private DatagramSocket udp;
@@ -151,7 +160,9 @@ public class KaraokeServer {
     }
 
     private void start(Path dir) throws Exception {
+        this.songsDir = dir;
         loadSongs(dir);
+        this.localSongCount = songs.size();
         rooms.put(DEFAULT_ROOM, new Room(DEFAULT_ROOM, ""));
 
         udp = new DatagramSocket(AudioConfig.UDP_PORT);
@@ -320,6 +331,10 @@ public class KaraokeServer {
                     out.println("ERR Please JOIN first");
                 } else if (cmd.equals("SONGS")) {
                     out.println("SONGLIST " + songList());
+                } else if (cmd.equals(Protocol.CMD_ONLINE_SEARCH)) {
+                    handleOnlineSearch(arg, out);
+                } else if (cmd.equals(Protocol.CMD_ONLINE_ADD)) {
+                    handleOnlineAdd(me.room, arg, out);
                 } else if (cmd.equals("QUEUE_ADD")) {
                     queueAdd(me.room, arg, out);
                 } else if (cmd.equals("QUEUE_REMOVE")) {
@@ -410,6 +425,8 @@ public class KaraokeServer {
             out.println("QUEUE " + room.queuePayload());
             if (room.currentSongIdx >= 0 && room.currentSongPcm != null) {
                 out.println("LOAD " + room.currentSongIdx + " " + room.currentSongPcm.length + " " + room.currentSongTitle);
+                out.println(Protocol.RES_VIDEO + " " + room.currentSongIdx + " "
+                        + (room.currentSongVideo != null ? room.currentSongVideo.length : 0));
                 out.println(lyricsCommand(room.currentSongIdx, room.currentSongLyricsBase64));
                 out.println(bgCommand(room.currentSongIdx, room.currentSongBgBase64));
                 if (room.songPaused) {
@@ -450,11 +467,94 @@ public class KaraokeServer {
 
     private String songList() {
         List<String> items = new ArrayList<>();
-        for (int i = 0; i < songs.size(); i++) {
-            String n = songs.get(i).getFileName().toString();
-            items.add(i + "|" + n.substring(0, n.length() - 4));
+        synchronized (songs) {
+            int limit = Math.min(localSongCount, songs.size());
+            for (int i = 0; i < limit; i++) {
+                String n = songs.get(i).getFileName().toString();
+                items.add(i + "|" + n.substring(0, n.length() - 4));
+            }
         }
         return String.join(";", items);
+    }
+
+    private Path getSongPath(int idx) {
+        synchronized (songs) {
+            if (idx < 0 || idx >= songs.size()) return null;
+            return songs.get(idx);
+        }
+    }
+
+    /** Đăng ký bài hát online vào bộ nhớ tạm của phiên Server, không thêm vào danh sách Có sẵn (SONGLIST). */
+    private int registerOnlineSong(String songName) {
+        Path wavPath = onlineCacheDir.resolve(songName + ".wav");
+        synchronized (songs) {
+            for (int i = localSongCount; i < songs.size(); i++) {
+                if (songTitle(i).equalsIgnoreCase(songName)) {
+                    return i;
+                }
+            }
+            songs.add(wavPath);
+            return songs.size() - 1;
+        }
+    }
+
+    private void handleOnlineSearch(String arg, PrintWriter out) {
+        if (arg.isBlank()) {
+            sendOnlineErr(out, "Vui lòng nhập từ khóa tìm kiếm.");
+            return;
+        }
+        onlinePool.submit(() -> {
+            try {
+                String keyword = new String(Base64.getDecoder().decode(arg.trim()), StandardCharsets.UTF_8);
+                List<OnlineSongService.SearchItem> items = onlineSongService.search(keyword, 6);
+                out.println(Protocol.RES_ONLINE_START);
+                for (OnlineSongService.SearchItem it : items) {
+                    String tB64 = Base64.getEncoder().encodeToString(it.title().getBytes(StandardCharsets.UTF_8));
+                    String uB64 = Base64.getEncoder().encodeToString(it.thumbUrl().getBytes(StandardCharsets.UTF_8));
+                    out.println(Protocol.RES_ONLINE_ITEM + " " + it.videoId() + "|" + it.duration() + "|" + tB64 + "|" + uB64);
+                }
+                out.println(Protocol.RES_ONLINE_END);
+            } catch (Exception ex) {
+                sendOnlineErr(out, "Lỗi tìm kiếm: " + ex.getMessage());
+            }
+        });
+    }
+
+    private void handleOnlineAdd(Room room, String arg, PrintWriter out) {
+        String[] p = arg.split("\\|", 3);
+        if (p.length < 3) {
+            sendOnlineErr(out, "Dữ liệu yêu cầu tải bài không hợp lệ.");
+            return;
+        }
+        onlinePool.submit(() -> {
+            try {
+                String videoId = p[0].trim();
+                String title = new String(Base64.getDecoder().decode(p[1].trim()), StandardCharsets.UTF_8);
+                String thumbUrl = new String(Base64.getDecoder().decode(p[2].trim()), StandardCharsets.UTF_8);
+
+                String songName = onlineSongService.downloadAndPrepare(
+                        videoId, title, thumbUrl, onlineCacheDir,
+                        status -> broadcastRoomOnlineStatus(room, status)
+                );
+
+                int newIdx = registerOnlineSong(songName);
+                addSongToRoomQueue(room, newIdx);
+            } catch (Exception ex) {
+                sendOnlineErr(out, "Không thể tải bài: " + ex.getMessage());
+            }
+        });
+    }
+
+    private void broadcastRoomOnlineStatus(Room room, String message) {
+        if (room == null || message == null) return;
+        String b64 = Base64.getEncoder().encodeToString(message.getBytes(StandardCharsets.UTF_8));
+        room.broadcastText(Protocol.RES_ONLINE_STATUS + " " + b64);
+    }
+
+    private void sendOnlineErr(PrintWriter out, String message) {
+        String safe = (message == null || message.isBlank()) ? "Lỗi không xác định" : message;
+        String b64 = Base64.getEncoder().encodeToString(safe.getBytes(StandardCharsets.UTF_8));
+        out.println(Protocol.RES_ONLINE_ERR + " " + b64);
     }
 
     private void fileLoop() {
@@ -475,8 +575,11 @@ public class KaraokeServer {
              BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
              OutputStream out = s.getOutputStream()) {
             String line = in.readLine();
-            if (line == null || !line.startsWith("GET ")) return;
-            String[] parts = line.substring(4).trim().split("\\s+");
+            if (line == null) return;
+            boolean isVideo = line.startsWith("GET_VIDEO ");
+            if (!isVideo && !line.startsWith("GET ")) return;
+            String arg = isVideo ? line.substring(10).trim() : line.substring(4).trim();
+            String[] parts = arg.split("\\s+");
             String roomName;
             int idx;
             if (parts.length == 1) {
@@ -488,26 +591,27 @@ public class KaraokeServer {
             }
             Room room = rooms.get(roomName);
             if (room == null) return;
-            byte[] pcm = room.currentSongPcm;
-            if (idx == room.currentSongIdx && pcm != null) {
-                out.write(pcm);
+            byte[] data = isVideo ? room.currentSongVideo : room.currentSongPcm;
+            if (idx == room.currentSongIdx && data != null) {
+                out.write(data);
                 out.flush();
             }
         } catch (Exception ignored) { }
     }
 
     private String songTitle(int idx) {
-        return songs.get(idx).getFileName().toString().replaceAll("(?i)\\.wav$", "");
+        Path p = getSongPath(idx);
+        return p != null ? p.getFileName().toString().replaceAll("(?i)\\.wav$", "") : "";
     }
 
     /** Tìm file .lrc cùng tên với file .wav của bài hát, đọc UTF-8 và mã hóa Base64. */
     private String loadLyricsBase64(int idx) {
-        if (idx < 0 || idx >= songs.size()) return null;
-        Path wavPath = songs.get(idx);
+        Path wavPath = getSongPath(idx);
+        if (wavPath == null) return null;
         String title = songTitle(idx);
         Path lrcPath = wavPath.resolveSibling(title + ".lrc");
         if (!Files.isRegularFile(lrcPath)) {
-            Path fallback = Paths.get("songs", title + ".lrc");
+            Path fallback = songsDir.resolve(title + ".lrc");
             if (Files.isRegularFile(fallback)) {
                 lrcPath = fallback;
             } else {
@@ -536,13 +640,13 @@ public class KaraokeServer {
 
     /** Tìm ảnh nền trong thư mục con nen/ trùng tên với bài hát (.jpg, .jpeg, .png) và mã hóa Base64. */
     private String loadBackgroundBase64(int idx) {
-        if (idx < 0 || idx >= songs.size()) return null;
-        Path wavPath = songs.get(idx);
+        Path wavPath = getSongPath(idx);
+        if (wavPath == null) return null;
         String title = songTitle(idx);
         Path parent = wavPath.getParent();
         Path bgPath = findBackgroundFile(parent != null ? parent.resolve("nen") : null, title);
         if (bgPath == null) {
-            bgPath = findBackgroundFile(Paths.get("songs", "nen"), title);
+            bgPath = findBackgroundFile(songsDir.resolve("nen"), title);
         }
         if (bgPath == null) return null;
         try {
@@ -580,6 +684,20 @@ public class KaraokeServer {
         }
     }
 
+    private byte[] loadVideoBytes(int idx) {
+        Path wavPath = getSongPath(idx);
+        if (wavPath == null) return null;
+        String title = songTitle(idx);
+        Path vidPath = wavPath.resolveSibling(title + ".vid");
+        if (!Files.isRegularFile(vidPath)) return null;
+        try {
+            byte[] bytes = Files.readAllBytes(vidPath);
+            return bytes.length > 0 ? bytes : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private static String bgCommand(int songIdx, String base64) {
         if (base64 == null || base64.isEmpty()) {
             return "BG " + songIdx + " NONE";
@@ -595,10 +713,15 @@ public class KaraokeServer {
             out.println("ERR Invalid song number");
             return;
         }
-        if (idx < 0 || idx >= songs.size()) {
+        if (getSongPath(idx) == null) {
             out.println("ERR Song not found");
             return;
         }
+        addSongToRoomQueue(room, idx);
+    }
+
+    private void addSongToRoomQueue(Room room, int idx) {
+        if (room == null || getSongPath(idx) == null) return;
         String title = songTitle(idx);
         synchronized (room) {
             room.queue.add(new QueueItem(idx, title, false));
@@ -651,19 +774,21 @@ public class KaraokeServer {
             target = room.queue.get(qIdx);
         }
 
-        if (target.songIdx < 0 || target.songIdx >= songs.size()) {
+        Path songPath = getSongPath(target.songIdx);
+        if (songPath == null) {
             out.println("ERR Song not found");
             return;
         }
         byte[] pcm;
         try {
-            pcm = loadNormalizedPcm(songs.get(target.songIdx));
+            pcm = loadNormalizedPcm(songPath);
         } catch (Exception e) {
             out.println("ERR Cannot load song: " + e.getMessage());
             return;
         }
         String lyricsB64 = loadLyricsBase64(target.songIdx);
         String bgB64 = loadBackgroundBase64(target.songIdx);
+        byte[] videoBytes = loadVideoBytes(target.songIdx);
 
         int pickSeq;
         synchronized (room) {
@@ -675,7 +800,7 @@ public class KaraokeServer {
             room.clearQueuePlayingFlags();
             target.playing = true;
             room.activeQueueIndex = currentIdx;
-            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm, lyricsB64, bgB64);
+            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm, videoBytes, lyricsB64, bgB64);
             room.broadcastText("QUEUE " + room.queuePayload());
         }
 
@@ -690,11 +815,11 @@ public class KaraokeServer {
             out.println("ERR Invalid song number");
             return;
         }
-        if (idx < 0 || idx >= songs.size()) {
+        Path song = getSongPath(idx);
+        if (song == null) {
             out.println("ERR Song not found");
             return;
         }
-        Path song = songs.get(idx);
         byte[] pcm;
         try {
             pcm = loadNormalizedPcm(song);
@@ -704,13 +829,14 @@ public class KaraokeServer {
         }
         String lyricsB64 = loadLyricsBase64(idx);
         String bgB64 = loadBackgroundBase64(idx);
+        byte[] videoBytes = loadVideoBytes(idx);
 
         String title = songTitle(idx);
         int pickSeq;
         synchronized (room) {
             boolean hadPlayingInQueue = room.activeQueueIndex >= 0;
             room.clearQueuePlayingFlags();
-            pickSeq = prepareAndBroadcastLoad(room, idx, title, pcm, lyricsB64, bgB64);
+            pickSeq = prepareAndBroadcastLoad(room, idx, title, pcm, videoBytes, lyricsB64, bgB64);
             if (hadPlayingInQueue) {
                 room.broadcastText("QUEUE " + room.queuePayload());
             }
@@ -719,8 +845,8 @@ public class KaraokeServer {
         startSyncWaiter(room, idx, title, pickSeq);
     }
 
-    /** Chuẩn bị trạng thái bài hát (gọi bên trong synchronized (room)) và gửi LOAD + LYRICS + BG tới cả phòng. */
-    private int prepareAndBroadcastLoad(Room room, int idx, String title, byte[] pcm, String lyricsBase64, String bgBase64) {
+    /** Chuẩn bị trạng thái bài hát (gọi bên trong synchronized (room)) và gửi LOAD + VIDEO + LYRICS + BG tới cả phòng. */
+    private int prepareAndBroadcastLoad(Room room, int idx, String title, byte[] pcm, byte[] videoBytes, String lyricsBase64, String bgBase64) {
         room.songLoading = true;
         room.songPlaying = false;
         room.songPaused = false;
@@ -730,6 +856,7 @@ public class KaraokeServer {
         room.currentSongIdx = idx;
         room.currentSongTitle = title;
         room.currentSongPcm = pcm;
+        room.currentSongVideo = videoBytes;
         room.currentSongLyricsBase64 = lyricsBase64;
         room.currentSongBgBase64 = bgBase64;
         int pickSeq = ++room.songPickSeq;
@@ -738,6 +865,7 @@ public class KaraokeServer {
             m.startedPickSeq = -1;
         }
         room.broadcastText("LOAD " + idx + " " + pcm.length + " " + title);
+        room.broadcastText(Protocol.RES_VIDEO + " " + idx + " " + (videoBytes != null ? videoBytes.length : 0));
         room.broadcastText(lyricsCommand(idx, lyricsBase64));
         room.broadcastText(bgCommand(idx, bgBase64));
         return pickSeq;
@@ -909,10 +1037,11 @@ public class KaraokeServer {
     }
 
     private void startAutoNextSong(Room room, QueueItem target, int expectedSeq) {
-        if (target.songIdx < 0 || target.songIdx >= songs.size()) return;
+        Path songPath = getSongPath(target.songIdx);
+        if (songPath == null) return;
         byte[] pcm;
         try {
-            pcm = loadNormalizedPcm(songs.get(target.songIdx));
+            pcm = loadNormalizedPcm(songPath);
         } catch (Exception e) {
             synchronized (room) {
                 if (room.songPickSeq == expectedSeq) {
@@ -925,6 +1054,7 @@ public class KaraokeServer {
         }
         String lyricsB64 = loadLyricsBase64(target.songIdx);
         String bgB64 = loadBackgroundBase64(target.songIdx);
+        byte[] videoBytes = loadVideoBytes(target.songIdx);
 
         int pickSeq;
         synchronized (room) {
@@ -939,7 +1069,7 @@ public class KaraokeServer {
             room.clearQueuePlayingFlags();
             target.playing = true;
             room.activeQueueIndex = idxInQueue;
-            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm, lyricsB64, bgB64);
+            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm, videoBytes, lyricsB64, bgB64);
             room.broadcastText("QUEUE " + room.queuePayload());
         }
 

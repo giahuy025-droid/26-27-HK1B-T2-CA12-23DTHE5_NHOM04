@@ -15,5 +15,14 @@ public final class Protocol {
     // userId dành riêng cho nhạc nền. */
     public static final short MUSIC_ID = 0;
 
+    public static final String CMD_ONLINE_SEARCH = "ONLINE_SEARCH";
+    public static final String CMD_ONLINE_ADD    = "ONLINE_ADD";
+    public static final String RES_ONLINE_START  = "ONLINE_RES_START";
+    public static final String RES_ONLINE_ITEM   = "ONLINE_ITEM";
+    public static final String RES_ONLINE_END    = "ONLINE_RES_END";
+    public static final String RES_ONLINE_STATUS = "ONLINE_STATUS";
+    public static final String RES_ONLINE_ERR    = "ONLINE_ERR";
+    public static final String RES_VIDEO         = "VIDEO";
+
     private Protocol() {}
 }
