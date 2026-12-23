@@ -28,6 +28,7 @@ public class KaraokeServer {
         volatile SocketAddress udpAddr;
         volatile Room room;
         volatile int readySongIdx = -1;
+        volatile int startedPickSeq = -1;
 
         Member(short id, String name, int token, PrintWriter out) {
             this.id = id;
@@ -37,16 +38,33 @@ public class KaraokeServer {
         }
     }
 
+    static class QueueItem {
+        final int songIdx;
+        final String title;
+        volatile boolean playing;
+
+        QueueItem(int songIdx, String title, boolean playing) {
+            this.songIdx = songIdx;
+            this.title = title;
+            this.playing = playing;
+        }
+    }
+
     static class Room {
         final String name;
         final String password;
         final Map<Short, Member> members = new ConcurrentHashMap<>();
+        final List<QueueItem> queue = new ArrayList<>();
+        volatile int activeQueueIndex = -1;
         volatile int currentSongIdx = -1;
         volatile String currentSongTitle;
         volatile byte[] currentSongPcm;
+        volatile boolean songLoading = false;
         volatile boolean songPlaying = false;
         volatile boolean songPaused = false;
         volatile int songPosBytes = 0;
+        volatile int playbackBaseOffsetMs = 0;
+        volatile long playbackStartNanos = 0L;
         volatile int songPickSeq = 0;
         int mixSeq = 0;
 
@@ -63,20 +81,56 @@ public class KaraokeServer {
             return members.values().stream().map(m -> m.name).sorted().collect(Collectors.joining(","));
         }
 
+        synchronized String queuePayload() {
+            if (queue.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < queue.size(); i++) {
+                if (i > 0) sb.append(';');
+                QueueItem it = queue.get(i);
+                sb.append(it.songIdx).append('|').append(it.title).append('|').append(it.playing ? '1' : '0');
+            }
+            return sb.toString();
+        }
+
+        int currentOffsetMs() {
+            byte[] pcm = currentSongPcm;
+            if (currentSongIdx < 0 || pcm == null) return 0;
+            int maxMs = (pcm.length + AudioConfig.BYTES_PER_MS - 1) / AudioConfig.BYTES_PER_MS;
+            int ms;
+            if (songPlaying && !songPaused) {
+                long elapsed = Math.max(0L, (System.nanoTime() - playbackStartNanos) / 1_000_000L);
+                ms = playbackBaseOffsetMs + (int) Math.min(Integer.MAX_VALUE - playbackBaseOffsetMs, elapsed);
+            } else {
+                ms = playbackBaseOffsetMs;
+            }
+            return Math.max(0, Math.min(ms, maxMs));
+        }
+
         void broadcastText(String msg) {
             for (Member m : members.values()) {
                 m.out.println(msg);
             }
         }
 
+        synchronized void clearQueuePlayingFlags() {
+            for (QueueItem it : queue) {
+                it.playing = false;
+            }
+            activeQueueIndex = -1;
+        }
+
         synchronized void clearSongState() {
             songPickSeq++;
+            songLoading = false;
             songPlaying = false;
             songPaused = false;
             songPosBytes = 0;
+            playbackBaseOffsetMs = 0;
+            playbackStartNanos = 0L;
             currentSongIdx = -1;
             currentSongTitle = null;
             currentSongPcm = null;
+            clearQueuePlayingFlags();
         }
     }
 
@@ -178,9 +232,11 @@ public class KaraokeServer {
         List<byte[]> frames = new ArrayList<>();
         while (true) {
             for (Room r : rooms.values()) {
-                if (r.songPlaying && !r.songPaused && r.currentSongPcm != null) {
-                    r.songPosBytes += AudioConfig.FRAME_BYTES;
-                    if (r.songPosBytes >= r.currentSongPcm.length) {
+                byte[] pcm = r.currentSongPcm;
+                if (r.songPlaying && !r.songPaused && pcm != null) {
+                    long elapsedBytes = (long) r.currentOffsetMs() * AudioConfig.BYTES_PER_MS;
+                    r.songPosBytes = (int) Math.min(pcm.length, elapsedBytes);
+                    if (elapsedBytes >= pcm.length) {
                         onSongFinished(r);
                     }
                 }
@@ -256,6 +312,12 @@ public class KaraokeServer {
                     out.println("ERR Please JOIN first");
                 } else if (cmd.equals("SONGS")) {
                     out.println("SONGLIST " + songList());
+                } else if (cmd.equals("QUEUE_ADD")) {
+                    queueAdd(me.room, arg, out);
+                } else if (cmd.equals("QUEUE_REMOVE")) {
+                    queueRemove(me.room, arg, out);
+                } else if (cmd.equals("QUEUE_PLAY")) {
+                    queuePlay(me.room, arg, out);
                 } else if (cmd.equals("PICK")) {
                     pick(me.room, arg, out);
                 } else if (cmd.equals("READY")) {
@@ -330,11 +392,23 @@ public class KaraokeServer {
         int token = generateToken();
         Member me = new Member((short) nextId.getAndIncrement(), userName, token, out);
         me.room = room;
-        members.put(me.id, me);
-        room.members.put(me.id, me);
+        synchronized (room) {
+            members.put(me.id, me);
+            room.members.put(me.id, me);
 
-        out.println("JOINED " + me.id + " " + token + " " + room.name);
-        room.broadcastText("USERS " + room.userList());
+            out.println("JOINED " + me.id + " " + token + " " + room.name);
+            room.broadcastText("USERS " + room.userList());
+            // Gửi trạng thái hàng chờ và bài đang phát/tạm dừng cho client vào sau (Late Join)
+            out.println("QUEUE " + room.queuePayload());
+            if (room.currentSongIdx >= 0 && room.currentSongPcm != null) {
+                out.println("LOAD " + room.currentSongIdx + " " + room.currentSongPcm.length + " " + room.currentSongTitle);
+                if (room.songPaused) {
+                    out.println("PAUSED " + room.currentSongTitle);
+                } else if (room.songPlaying) {
+                    out.println("NOW " + room.currentSongTitle);
+                }
+            }
+        }
         System.out.println(me.name + " joined room '" + room.name + "' (id=" + me.id + ")");
         return me;
     }
@@ -343,12 +417,15 @@ public class KaraokeServer {
         members.remove(me.id);
         Room room = me.room;
         if (room != null) {
-            room.members.remove(me.id);
-            room.broadcastText("USERS " + room.userList());
-            if (!DEFAULT_ROOM.equals(room.name) && room.members.isEmpty()) {
-                room.clearSongState();
-                rooms.remove(room.name, room);
-                System.out.println("Closed empty room: " + room.name);
+            synchronized (room) {
+                room.members.remove(me.id);
+                room.broadcastText("USERS " + room.userList());
+                if (!DEFAULT_ROOM.equals(room.name) && room.members.isEmpty()) {
+                    room.queue.clear();
+                    room.clearSongState();
+                    rooms.remove(room.name, room);
+                    System.out.println("Closed empty room: " + room.name);
+                }
             }
             System.out.println(me.name + " left room '" + room.name + "'");
         }
@@ -409,6 +486,98 @@ public class KaraokeServer {
         } catch (Exception ignored) { }
     }
 
+    private String songTitle(int idx) {
+        return songs.get(idx).getFileName().toString().replaceAll("(?i)\\.wav$", "");
+    }
+
+    private void queueAdd(Room room, String arg, PrintWriter out) {
+        int idx;
+        try {
+            idx = Integer.parseInt(arg.trim());
+        } catch (NumberFormatException e) {
+            out.println("ERR Invalid song number");
+            return;
+        }
+        if (idx < 0 || idx >= songs.size()) {
+            out.println("ERR Song not found");
+            return;
+        }
+        String title = songTitle(idx);
+        synchronized (room) {
+            room.queue.add(new QueueItem(idx, title, false));
+            room.broadcastText("QUEUE " + room.queuePayload());
+        }
+    }
+
+    private void queueRemove(Room room, String arg, PrintWriter out) {
+        int qIdx;
+        try {
+            qIdx = Integer.parseInt(arg.trim());
+        } catch (NumberFormatException e) {
+            out.println("ERR Invalid queue index");
+            return;
+        }
+        synchronized (room) {
+            if (qIdx < 0 || qIdx >= room.queue.size()) {
+                out.println("ERR Queue item not found");
+                return;
+            }
+            QueueItem removed = room.queue.remove(qIdx);
+            if (qIdx == room.activeQueueIndex || removed.playing) {
+                room.activeQueueIndex = -1;
+            } else if (qIdx < room.activeQueueIndex) {
+                room.activeQueueIndex--;
+            }
+            room.broadcastText("QUEUE " + room.queuePayload());
+        }
+    }
+
+    private void queuePlay(Room room, String arg, PrintWriter out) {
+        int qIdx;
+        try {
+            qIdx = Integer.parseInt(arg.trim());
+        } catch (NumberFormatException e) {
+            out.println("ERR Invalid queue index");
+            return;
+        }
+        QueueItem target;
+        synchronized (room) {
+            if (qIdx < 0 || qIdx >= room.queue.size()) {
+                out.println("ERR Queue item not found");
+                return;
+            }
+            target = room.queue.get(qIdx);
+        }
+
+        if (target.songIdx < 0 || target.songIdx >= songs.size()) {
+            out.println("ERR Song not found");
+            return;
+        }
+        byte[] pcm;
+        try {
+            pcm = loadNormalizedPcm(songs.get(target.songIdx));
+        } catch (Exception e) {
+            out.println("ERR Cannot load song: " + e.getMessage());
+            return;
+        }
+
+        int pickSeq;
+        synchronized (room) {
+            int currentIdx = room.queue.indexOf(target);
+            if (currentIdx < 0) {
+                out.println("ERR Queue item removed");
+                return;
+            }
+            room.clearQueuePlayingFlags();
+            target.playing = true;
+            room.activeQueueIndex = currentIdx;
+            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm);
+            room.broadcastText("QUEUE " + room.queuePayload());
+        }
+
+        startSyncWaiter(room, target.songIdx, target.title, pickSeq);
+    }
+
     private void pick(Room room, String arg, PrintWriter out) {
         int idx;
         try {
@@ -430,23 +599,41 @@ public class KaraokeServer {
             return;
         }
 
-        String title = song.getFileName().toString().replaceAll("(?i)\\.wav$", "");
+        String title = songTitle(idx);
         int pickSeq;
         synchronized (room) {
-            room.songPlaying = false;
-            room.songPaused = false;
-            room.songPosBytes = 0;
-            room.currentSongIdx = idx;
-            room.currentSongTitle = title;
-            room.currentSongPcm = pcm;
-            pickSeq = ++room.songPickSeq;
-            for (Member m : room.members.values()) {
-                m.readySongIdx = -1;
+            boolean hadPlayingInQueue = room.activeQueueIndex >= 0;
+            room.clearQueuePlayingFlags();
+            pickSeq = prepareAndBroadcastLoad(room, idx, title, pcm);
+            if (hadPlayingInQueue) {
+                room.broadcastText("QUEUE " + room.queuePayload());
             }
         }
 
-        room.broadcastText("LOAD " + idx + " " + pcm.length + " " + title);
+        startSyncWaiter(room, idx, title, pickSeq);
+    }
 
+    /** Chuẩn bị trạng thái bài hát (gọi bên trong synchronized (room)) và gửi LOAD tới cả phòng. */
+    private int prepareAndBroadcastLoad(Room room, int idx, String title, byte[] pcm) {
+        room.songLoading = true;
+        room.songPlaying = false;
+        room.songPaused = false;
+        room.songPosBytes = 0;
+        room.playbackBaseOffsetMs = 0;
+        room.playbackStartNanos = 0L;
+        room.currentSongIdx = idx;
+        room.currentSongTitle = title;
+        room.currentSongPcm = pcm;
+        int pickSeq = ++room.songPickSeq;
+        for (Member m : room.members.values()) {
+            m.readySongIdx = -1;
+            m.startedPickSeq = -1;
+        }
+        room.broadcastText("LOAD " + idx + " " + pcm.length + " " + title);
+        return pickSeq;
+    }
+
+    private void startSyncWaiter(Room room, int idx, String title, int pickSeq) {
         Thread syncWaiter = new Thread(() -> waitAndStart(room, idx, title, pickSeq),
                 "sync-waiter-" + room.name + "-" + pickSeq);
         syncWaiter.setDaemon(true);
@@ -474,18 +661,41 @@ public class KaraokeServer {
         }
         synchronized (room) {
             if (room.songPickSeq != pickSeq || room.currentSongIdx != idx) return;
+            room.songLoading = false;
             room.songPosBytes = 0;
+            room.playbackBaseOffsetMs = 0;
+            room.playbackStartNanos = System.nanoTime();
             room.songPaused = false;
             room.songPlaying = true;
-            room.broadcastText("START " + idx + " 0");
-            room.broadcastText("NOW " + title);
+            for (Member m : room.members.values()) {
+                if (m.readySongIdx == idx) {
+                    m.startedPickSeq = pickSeq;
+                    m.out.println("START " + idx + " 0");
+                }
+                m.out.println("NOW " + title);
+            }
         }
     }
 
     private void markReady(Member me, String arg) {
+        int idx;
         try {
-            me.readySongIdx = Integer.parseInt(arg.trim());
-        } catch (NumberFormatException ignored) { }
+            idx = Integer.parseInt(arg.trim());
+        } catch (NumberFormatException ignored) {
+            return;
+        }
+        Room room = me.room;
+        if (room == null) return;
+        synchronized (room) {
+            me.readySongIdx = idx;
+            // Nếu bài đang phát sẵn trong phòng (client vào sau hoặc tải chậm), gửi START kèm offset hiện tại cho riêng client này
+            if (room.currentSongIdx == idx && room.songPlaying && !room.songPaused
+                    && me.startedPickSeq != room.songPickSeq) {
+                int offsetMs = room.currentOffsetMs();
+                me.startedPickSeq = room.songPickSeq;
+                me.out.println("START " + idx + " " + offsetMs);
+            }
+        }
     }
 
     private static byte[] loadNormalizedPcm(Path file) throws Exception {
@@ -505,6 +715,10 @@ public class KaraokeServer {
                 out.println("ERR Already paused");
                 return;
             }
+            int offsetMs = room.currentOffsetMs();
+            room.playbackBaseOffsetMs = offsetMs;
+            room.songPosBytes = Math.min(room.currentSongPcm != null ? room.currentSongPcm.length : 0,
+                    (offsetMs / AudioConfig.FRAME_MS) * AudioConfig.FRAME_BYTES);
             room.songPlaying = false;
             room.songPaused = true;
             room.broadcastText("PAUSED " + room.currentSongTitle);
@@ -521,11 +735,20 @@ public class KaraokeServer {
                 out.println("ERR Not paused");
                 return;
             }
-            int offsetMs = (room.songPosBytes / AudioConfig.FRAME_BYTES) * AudioConfig.FRAME_MS;
+            int offsetMs = room.currentOffsetMs();
+            room.playbackBaseOffsetMs = offsetMs;
+            room.playbackStartNanos = System.nanoTime();
+            room.songPosBytes = Math.min(room.currentSongPcm != null ? room.currentSongPcm.length : 0,
+                    (offsetMs / AudioConfig.FRAME_MS) * AudioConfig.FRAME_BYTES);
             room.songPaused = false;
             room.songPlaying = true;
-            room.broadcastText("START " + room.currentSongIdx + " " + offsetMs);
-            room.broadcastText("RESUMED " + room.currentSongTitle);
+            for (Member m : room.members.values()) {
+                if (m.readySongIdx == room.currentSongIdx) {
+                    m.startedPickSeq = room.songPickSeq;
+                    m.out.println("START " + room.currentSongIdx + " " + offsetMs);
+                }
+                m.out.println("RESUMED " + room.currentSongTitle);
+            }
         }
     }
 
@@ -536,17 +759,79 @@ public class KaraokeServer {
                 return;
             }
             room.clearSongState();
+            room.broadcastText("QUEUE " + room.queuePayload());
             room.broadcastText("NOW (none)");
         }
     }
 
     private void onSongFinished(Room room) {
+        QueueItem nextItem = null;
+        int seqSnapshot;
         synchronized (room) {
-            if (room.currentSongIdx >= 0) {
-                room.clearSongState();
+            if (room.currentSongIdx < 0 || !room.songPlaying) return;
+            int finishedQueueIdx = room.activeQueueIndex;
+            if (finishedQueueIdx >= 0 && finishedQueueIdx < room.queue.size()) {
+                room.queue.remove(finishedQueueIdx);
+                if (finishedQueueIdx < room.queue.size()) {
+                    nextItem = room.queue.get(finishedQueueIdx);
+                }
+            }
+            room.clearSongState();
+            seqSnapshot = room.songPickSeq;
+
+            if (nextItem != null) {
+                nextItem.playing = true;
+                room.activeQueueIndex = finishedQueueIdx;
+                room.broadcastText("QUEUE " + room.queuePayload());
+            } else {
+                room.broadcastText("QUEUE " + room.queuePayload());
                 room.broadcastText("NOW (none)");
+                return;
             }
         }
+
+        final QueueItem target = nextItem;
+        final int expectedSeq = seqSnapshot;
+        Thread autoNext = new Thread(() -> startAutoNextSong(room, target, expectedSeq),
+                "auto-next-" + room.name + "-" + expectedSeq);
+        autoNext.setDaemon(true);
+        autoNext.start();
+    }
+
+    private void startAutoNextSong(Room room, QueueItem target, int expectedSeq) {
+        if (target.songIdx < 0 || target.songIdx >= songs.size()) return;
+        byte[] pcm;
+        try {
+            pcm = loadNormalizedPcm(songs.get(target.songIdx));
+        } catch (Exception e) {
+            synchronized (room) {
+                if (room.songPickSeq == expectedSeq) {
+                    room.clearSongState();
+                    room.broadcastText("QUEUE " + room.queuePayload());
+                    room.broadcastText("NOW (none)");
+                }
+            }
+            return;
+        }
+
+        int pickSeq;
+        synchronized (room) {
+            if (room.songPickSeq != expectedSeq) return;
+            int idxInQueue = room.queue.indexOf(target);
+            if (idxInQueue < 0) {
+                room.clearSongState();
+                room.broadcastText("QUEUE " + room.queuePayload());
+                room.broadcastText("NOW (none)");
+                return;
+            }
+            room.clearQueuePlayingFlags();
+            target.playing = true;
+            room.activeQueueIndex = idxInQueue;
+            pickSeq = prepareAndBroadcastLoad(room, target.songIdx, target.title, pcm);
+            room.broadcastText("QUEUE " + room.queuePayload());
+        }
+
+        startSyncWaiter(room, target.songIdx, target.title, pickSeq);
     }
 
     private void broadcastAudio(Room room, byte[] pcm, int seq, int ts) {
