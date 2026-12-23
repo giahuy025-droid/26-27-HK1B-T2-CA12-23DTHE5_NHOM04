@@ -3,13 +3,15 @@ package karaoke;
 /**
  * Giao thức điều khiển TCP (mỗi lệnh là một dòng văn bản UTF-8).
  *
- * Client -> Server:  JOIN <tên> | SONGS | PICK <số thứ tự> | PAUSE | RESUME | STOP | LEAVE
- * Server -> Client:  JOINED <id> | SONGLIST <id>|<tên>;<id>|<tên>... | USERS <a,b,c> | NOW <tên bài> | PAUSED <tên bài> | RESUMED <tên bài> | ERR <nội dung>
+ * Client -> Server:  ROOMS | CREATE <phòng> [mật khẩu] | JOIN <phòng> <tên> [mật khẩu] | SONGS | PICK <idx> | READY <idx> | PAUSE | RESUME | STOP | LEAVE
+ * Server -> Client:  ROOMLIST <phòng>|<số người>|<0|1>;... | CREATED <phòng> | JOINED <id> <token> <phòng> | SONGLIST <id>|<tên>;... | USERS <a,b,c> | LOAD <idx> <bytes> <tên> | START <idx> <offsetMs> | NOW <tên> | PAUSED <tên> | RESUMED <tên> | ERR <nội dung>
  *
- * Sau khi nhận JOINED, Client gửi 1 gói UDP rỗng (chỉ có header) để Server biết địa chỉ UDP của mình.
+ * Nhạc nền được tải trước qua cổng TCP FILE_PORT (5002): gửi "GET <phòng> <idx>", đồng bộ phát bằng START <idx> <offsetMs>.
+ * Sau khi nhận JOINED, Client gửi 1 gói UDP rỗng (kèm userId + token) để Server xác thực và ghi nhận địa chỉ UDP.
  **/
 public final class Protocol {
     public static final int TCP_PORT = 5001;
+    public static final int FILE_PORT = 5002;
     // userId dành riêng cho nhạc nền. */
     public static final short MUSIC_ID = 0;
 
