@@ -1,5 +1,6 @@
 package karaoke;
 
+import javax.imageio.ImageIO;
 import javax.sound.sampled.*;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -10,28 +11,37 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.awt.font.GlyphVector;
 import java.awt.geom.Arc2D;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.RoundRectangle2D;
+import java.awt.image.BufferedImage;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Giao diện đồ họa Java Swing Dark Neon Studio cho Karaoke Client.
  */
-public class KaraokeClientUI extends JFrame {
+@SuppressWarnings("serial")
+public final class KaraokeClientUI extends JFrame {
 
     // Bảng màu Dark Neon Studio
     private static final Color BG_DARK = new Color(11, 13, 21);
@@ -132,6 +142,16 @@ public class KaraokeClientUI extends JFrame {
 
     // Số thứ tự tải trước nhạc nền để tránh gói tải cũ ghi đè bài mới
     private final AtomicInteger loadRequestSeq = new AtomicInteger(0);
+
+    // Dữ liệu lời bài hát (.lrc) và ảnh nền khung LYRICS đồng bộ theo thời gian thực
+    private static final Pattern LRC_TIME_PATTERN = Pattern.compile("\\[(\\d{1,3}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
+    private final List<LyricLine> currentLyrics = new ArrayList<>();
+    private volatile long firstLyricMs = -1L;
+    private volatile int activeLyricsSongIdx = -1;
+    private volatile String activeSongTitle = "";
+    private volatile boolean songActive = false;
+    private final AtomicInteger bgLoadSeq = new AtomicInteger(0);
+    private volatile boolean bgLoadedLocally = false;
 
     public KaraokeClientUI() {
         super("KARAOKE LIVE - NHÓM 04");
@@ -311,68 +331,50 @@ public class KaraokeClientUI extends JFrame {
 
     private JComponent buildCenterStage() {
         RoundedPanel stageCard = new RoundedPanel(20, BG_CARD);
-        stageCard.setLayout(new BorderLayout(0, 12));
-        stageCard.setBorder(new EmptyBorder(16, 18, 16, 18));
+        stageCard.setLayout(new BorderLayout(0, 10));
+        stageCard.setBorder(new EmptyBorder(12, 18, 14, 18));
 
-        // Phần đầu: Pill thông số mạng tiếng Anh + Tiêu đề bài hát cỡ lớn
-        JPanel stageTop = new JPanel();
-        stageTop.setLayout(new BoxLayout(stageTop, BoxLayout.Y_AXIS));
-        stageTop.setOpaque(false);
-
+        // Đỉnh trên cùng: CHỈ giữ thanh pill thông số mạng tiếng Anh gọn gàng (nhường tối đa diện tích cho LYRICS)
         JPanel pillWrap = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
         pillWrap.setOpaque(false);
         RoundedPanel netPill = new RoundedPanel(20, BG_INNER, new Color(0, 229, 255, 65));
         netPill.setLayout(new BorderLayout());
-        netPill.setBorder(new EmptyBorder(5, 16, 5, 18));
+        netPill.setBorder(new EmptyBorder(4, 16, 4, 18));
         netStatsLabel.setFont(new Font("Consolas", Font.PLAIN, 12));
         netStatsLabel.setForeground(ACCENT_CYAN);
         netStatsLabel.setBorder(new EmptyBorder(0, 4, 0, 6));
         netPill.add(netStatsLabel, BorderLayout.CENTER);
         pillWrap.add(netPill);
-        stageTop.add(pillWrap);
+        stageCard.add(pillWrap, BorderLayout.NORTH);
 
-        stageTop.add(Box.createVerticalStrut(10));
-
-        nowPlayingTitle.setFont(new Font("Segoe UI", Font.BOLD, 25));
-        nowPlayingTitle.setForeground(TEXT_PRIMARY);
-        nowPlayingTitle.setAlignmentX(Component.CENTER_ALIGNMENT);
-        JPanel titleWrap = new JPanel(new BorderLayout());
-        titleWrap.setOpaque(false);
-        titleWrap.add(nowPlayingTitle, BorderLayout.CENTER);
-        stageTop.add(titleWrap);
-
-        stageCard.add(stageTop, BorderLayout.NORTH);
-
-        // Khung giữa: LỜI BÀI HÁT
+        // Khung giữa: LYRICS (chiếm tối đa diện tích giải phóng từ hàng dưới)
         stageCard.add(lyricsPanel, BorderLayout.CENTER);
 
-        // Hàng chia đôi phía dưới: chính xác ~40% trái (MIC) / ~60% phải (SÂN KHẤU TRỰC TIẾP)
-        // Bên trái (~40%): MIC (không có icon micro ở góc phải)
-        RoundedPanel micCard = new RoundedPanel(16, BG_INNER, new Color(255, 255, 255, 22));
-        micCard.setLayout(new BorderLayout(0, 8));
-        micCard.setBorder(new EmptyBorder(10, 12, 10, 12));
+        // Hàng chia đôi phía dưới thu gọn (~1/3 chiều cao cũ: 66px): ~40% trái (MIC) / ~60% phải (TRỰC TIẾP)
+        RoundedPanel micCard = new RoundedPanel(14, BG_INNER, new Color(255, 255, 255, 22));
+        micCard.setLayout(new BorderLayout(0, 4));
+        micCard.setBorder(new EmptyBorder(6, 10, 6, 10));
         JLabel micTitle = new JLabel("MIC");
-        micTitle.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        micTitle.setFont(new Font("Segoe UI", Font.BOLD, 10));
         micTitle.setForeground(ACCENT_CYAN);
         micCard.add(micTitle, BorderLayout.NORTH);
         micCard.add(visualizer, BorderLayout.CENTER);
 
-        // Bên phải (~60%): SÂN KHẤU TRỰC TIẾP (dùng RoundedPanel thay cho TitledBorder cũ)
-        RoundedPanel logCard = new RoundedPanel(16, BG_INNER, new Color(255, 255, 255, 22));
-        logCard.setLayout(new BorderLayout(0, 8));
-        logCard.setBorder(new EmptyBorder(10, 12, 10, 12));
-        JLabel logTitle = new JLabel("SÂN KHẤU TRỰC TIẾP");
-        logTitle.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        RoundedPanel logCard = new RoundedPanel(14, BG_INNER, new Color(255, 255, 255, 22));
+        logCard.setLayout(new BorderLayout(0, 3));
+        logCard.setBorder(new EmptyBorder(6, 10, 5, 10));
+        JLabel logTitle = new JLabel("TRỰC TIẾP");
+        logTitle.setFont(new Font("Segoe UI", Font.BOLD, 10));
         logTitle.setForeground(TEXT_MUTED);
         logCard.add(logTitle, BorderLayout.NORTH);
 
         logArea.setEditable(false);
         logArea.setLineWrap(true);
         logArea.setWrapStyleWord(true);
-        logArea.setFont(new Font("Consolas", Font.PLAIN, 12));
+        logArea.setFont(new Font("Consolas", Font.PLAIN, 11));
         logArea.setBackground(BG_INNER);
         logArea.setForeground(new Color(205, 215, 240));
-        logArea.setBorder(new EmptyBorder(2, 2, 2, 2));
+        logArea.setBorder(new EmptyBorder(0, 2, 0, 2));
         logCard.add(wrapScrollBorderless(logArea), BorderLayout.CENTER);
 
         JPanel bottomSplit = new JPanel(null) {
@@ -388,7 +390,7 @@ public class KaraokeClientUI extends JFrame {
             }
         };
         bottomSplit.setOpaque(false);
-        bottomSplit.setPreferredSize(new Dimension(0, 178));
+        bottomSplit.setPreferredSize(new Dimension(0, 66));
         bottomSplit.add(micCard);
         bottomSplit.add(logCard);
 
@@ -492,6 +494,13 @@ public class KaraokeClientUI extends JFrame {
                         jitterBuffer.getPacketLossPercent(),
                         jitterBuffer.getJitterMs(),
                         jitterBuffer.getBufferSize()));
+            }
+        }).start();
+
+        // Cập nhật lời bài hát định kỳ mỗi 80 ms theo vị trí phát thực tế
+        new Timer(80, e -> {
+            if (connected.get() && songActive) {
+                updateLyricsDisplay();
             }
         }).start();
     }
@@ -722,6 +731,7 @@ public class KaraokeClientUI extends JFrame {
     private void removeQueuedSong(int index) {
         if (!connected.get() || index < 0 || index >= upNextQueue.size()) return;
         QueueEntry removed = upNextQueue.get(index);
+        if (removed.playing) return;
         sendCommand("QUEUE_REMOVE " + index);
         appendLog("[-] Đã xóa khỏi hàng chờ: " + removed.title);
     }
@@ -867,76 +877,77 @@ public class KaraokeClientUI extends JFrame {
         new Thread(() -> {
             try {
                 tcp = new Socket(finalHost, Protocol.TCP_PORT);
-                BufferedReader in = new BufferedReader(
-                        new InputStreamReader(tcp.getInputStream(), StandardCharsets.UTF_8));
-                out = new PrintWriter(
-                        new OutputStreamWriter(tcp.getOutputStream(), StandardCharsets.UTF_8), true);
+                try (BufferedReader in = new BufferedReader(
+                        new InputStreamReader(tcp.getInputStream(), StandardCharsets.UTF_8))) {
+                    out = new PrintWriter(
+                            new OutputStreamWriter(tcp.getOutputStream(), StandardCharsets.UTF_8), true);
 
-                if (createFirst) {
-                    out.println(finalPass.isEmpty() ? ("CREATE " + finalRoom) : ("CREATE " + finalRoom + " " + finalPass));
-                    String createResp = in.readLine();
-                    if (createResp == null || !createResp.startsWith("CREATED ")) {
-                        throw new IOException("Cannot create room: " + createResp);
+                    if (createFirst) {
+                        out.println(finalPass.isEmpty() ? ("CREATE " + finalRoom) : ("CREATE " + finalRoom + " " + finalPass));
+                        String createResp = in.readLine();
+                        if (createResp == null || !createResp.startsWith("CREATED ")) {
+                            throw new IOException("Cannot create room: " + createResp);
+                        }
                     }
-                }
 
-                out.println(finalPass.isEmpty()
-                        ? ("JOIN " + finalRoom + " " + finalName)
-                        : ("JOIN " + finalRoom + " " + finalName + " " + finalPass));
-                String resp = in.readLine();
-                if (resp == null || !resp.startsWith("JOINED ")) {
-                    throw new IOException("Server rejected join: " + resp);
-                }
-                String[] jp = resp.substring(7).trim().split("\\s+");
-                clientId = Short.parseShort(jp[0]);
-                sessionToken = jp.length > 1 ? Integer.parseInt(jp[1]) : 0;
-                currentRoom = jp.length > 2 ? jp[2] : finalRoom;
-                currentHost = finalHost;
-                localPlaying.set(false);
-                localMusicPcm = null;
-                localSongIdx = -1;
-
-                udp = new DatagramSocket();
-                serverAddr = InetAddress.getByName(finalHost);
-                byte[] reg = new AudioPacket(clientId, sessionToken, 0, 0, new byte[0]).toBytes();
-                udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
-
-                speaker = AudioSystem.getSourceDataLine(AudioConfig.format());
-                speaker.open(AudioConfig.format(), AudioConfig.FRAME_BYTES * 8);
-                speaker.start();
-
-                mic = openMic();
-                connected.set(true);
-
-                SwingUtilities.invokeLater(() -> {
-                    statusDot.setDotColor(ACCENT_GREEN);
-                    statusLabel.setText(currentRoom + " • ID " + clientId);
-                    statusLabel.setForeground(ACCENT_GREEN);
-                    connectBtn.setText("NGẮT KẾT NỐI");
-                    connectBtn.setAccentColor(ACCENT_RED);
-                    connectBtn.setEnabled(true);
-                    hostField.setEnabled(false);
-                    nameField.setEnabled(false);
-                    roomField.setEnabled(false);
-                    passField.setEnabled(false);
-                    createRoomBtn.setEnabled(false);
-                    setControlsEnabled(true);
-                    if (mic == null) {
-                        micBtn.setText("Không có Mic");
-                        micBtn.setIcon(new VectorIcon(VectorIcon.Type.MIC_OFF, 14, TEXT_MUTED));
-                        micBtn.setAccentColor(BG_CARD_ALT);
-                        micBtn.setEnabled(false);
-                    } else {
-                        micOn.set(true);
-                        updateMicButtonVisual(true);
+                    out.println(finalPass.isEmpty()
+                            ? ("JOIN " + finalRoom + " " + finalName)
+                            : ("JOIN " + finalRoom + " " + finalName + " " + finalPass));
+                    String resp = in.readLine();
+                    if (resp == null || !resp.startsWith("JOINED ")) {
+                        throw new IOException("Server rejected join: " + resp);
                     }
-                    appendLog("[OK] Đã vào phòng '" + currentRoom + "' với tên " + finalName + " (ID=" + clientId + ")");
-                    rebuildLibraryUI();
-                });
+                    String[] jp = resp.substring(7).trim().split("\\s+");
+                    clientId = Short.parseShort(jp[0]);
+                    sessionToken = jp.length > 1 ? Integer.parseInt(jp[1]) : 0;
+                    currentRoom = jp.length > 2 ? jp[2] : finalRoom;
+                    currentHost = finalHost;
+                    localPlaying.set(false);
+                    localMusicPcm = null;
+                    localSongIdx = -1;
 
-                startAudioThreads();
-                sendCommand("SONGS");
-                readTcpLoop(in);
+                    udp = new DatagramSocket();
+                    serverAddr = InetAddress.getByName(finalHost);
+                    byte[] reg = new AudioPacket(clientId, sessionToken, 0, 0, new byte[0]).toBytes();
+                    udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
+
+                    speaker = AudioSystem.getSourceDataLine(AudioConfig.format());
+                    speaker.open(AudioConfig.format(), AudioConfig.FRAME_BYTES * 8);
+                    speaker.start();
+
+                    mic = openMic();
+                    connected.set(true);
+
+                    SwingUtilities.invokeLater(() -> {
+                        statusDot.setDotColor(ACCENT_GREEN);
+                        statusLabel.setText(currentRoom + " • ID " + clientId);
+                        statusLabel.setForeground(ACCENT_GREEN);
+                        connectBtn.setText("NGẮT KẾT NỐI");
+                        connectBtn.setAccentColor(ACCENT_RED);
+                        connectBtn.setEnabled(true);
+                        hostField.setEnabled(false);
+                        nameField.setEnabled(false);
+                        roomField.setEnabled(false);
+                        passField.setEnabled(false);
+                        createRoomBtn.setEnabled(false);
+                        setControlsEnabled(true);
+                        if (mic == null) {
+                            micBtn.setText("Không có Mic");
+                            micBtn.setIcon(new VectorIcon(VectorIcon.Type.MIC_OFF, 14, TEXT_MUTED));
+                            micBtn.setAccentColor(BG_CARD_ALT);
+                            micBtn.setEnabled(false);
+                        } else {
+                            micOn.set(true);
+                            updateMicButtonVisual(true);
+                        }
+                        appendLog("[OK] Đã vào phòng '" + currentRoom + "' với tên " + finalName + " (ID=" + clientId + ")");
+                        rebuildLibraryUI();
+                    });
+
+                    startAudioThreads();
+                    sendCommand("SONGS");
+                    readTcpLoop(in);
+                }
             } catch (Exception ex) {
                 SwingUtilities.invokeLater(() -> {
                     JOptionPane.showMessageDialog(this,
@@ -1128,6 +1139,17 @@ public class KaraokeClientUI extends JFrame {
             localMusicPcm = null;
             localSongIdx = -1;
             localPosBytes = 0;
+            activeLyricsSongIdx = songIdx;
+            activeSongTitle = title;
+            songActive = true;
+            currentLyrics.clear();
+            firstLyricMs = -1L;
+            loadLocalBackgroundAsync(title);
+            if (loadLocalLyricsFallback(title)) {
+                updateLyricsDisplay();
+            } else {
+                lyricsPanel.setLoadingLyrics();
+            }
             nowPlayingTitle.setText("Đang tải: " + title);
             appendLog("[Tải] Đang tải trước nhạc nền: " + title);
             new Thread(() -> {
@@ -1142,6 +1164,62 @@ public class KaraokeClientUI extends JFrame {
                     SwingUtilities.invokeLater(() -> appendLog("[Lỗi] Không thể tải nhạc nền: " + ex.getMessage()));
                 }
             }, "ui-song-preload").start();
+        } else if (line.startsWith("LYRICS ")) {
+            String rest = line.substring(7).trim();
+            String[] p = rest.split("\\s+", 2);
+            if (p.length >= 2) {
+                try {
+                    int songIdx = Integer.parseInt(p[0]);
+                    String data = p[1].trim();
+                    if (songIdx == activeLyricsSongIdx) {
+                        if ("NONE".equals(data)) {
+                            if (currentLyrics.isEmpty() && !loadLocalLyricsFallback(activeSongTitle)) {
+                                lyricsPanel.setNoLyrics();
+                            } else {
+                                updateLyricsDisplay();
+                            }
+                        } else {
+                            byte[] decoded = Base64.getDecoder().decode(data);
+                            String lrcContent = new String(decoded, StandardCharsets.UTF_8);
+                            List<LyricLine> parsed = parseLrc(lrcContent);
+                            currentLyrics.clear();
+                            currentLyrics.addAll(parsed);
+                            firstLyricMs = findFirstRealLyricMs();
+                            if (currentLyrics.isEmpty()) {
+                                if (!loadLocalLyricsFallback(activeSongTitle)) {
+                                    lyricsPanel.setNoLyrics();
+                                } else {
+                                    updateLyricsDisplay();
+                                }
+                            } else {
+                                updateLyricsDisplay();
+                            }
+                        }
+                    }
+                } catch (Exception ex) {
+                    appendLog("[Lỗi] Không thể đọc lời bài hát: " + ex.getMessage());
+                }
+            }
+        } else if (line.startsWith("BG ")) {
+            String rest = line.substring(3).trim();
+            String[] p = rest.split("\\s+", 2);
+            if (p.length >= 2) {
+                try {
+                    int songIdx = Integer.parseInt(p[0]);
+                    String data = p[1].trim();
+                    if (songIdx == activeLyricsSongIdx) {
+                        final int bgReqId = bgLoadSeq.get();
+                        if ("NONE".equals(data)) {
+                            if (!bgLoadedLocally && findLocalBackgroundFile(activeSongTitle) == null) {
+                                lyricsPanel.setBackgroundImage(null);
+                            }
+                        } else if (!bgLoadedLocally) {
+                            decodeRemoteBackgroundAsync(data, bgReqId);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         } else if (line.startsWith("START ")) {
             String[] p = line.substring(6).split("\\s+");
             int songIdx = Integer.parseInt(p[0]);
@@ -1155,33 +1233,245 @@ public class KaraokeClientUI extends JFrame {
                 if (alignedBytes < pcm.length) {
                     localPosBytes = Math.max(0, alignedBytes);
                     localPlaying.set(true);
+                    updatePlaybackButtons(true, true);
                 } else {
                     localPosBytes = pcm.length;
                     localPlaying.set(false);
                 }
+                updateLyricsDisplay();
             }
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
             if ("(none)".equals(song)) {
                 localPlaying.set(false);
+                songActive = false;
+                activeLyricsSongIdx = -1;
+                activeSongTitle = "";
+                bgLoadSeq.incrementAndGet();
+                bgLoadedLocally = false;
+                currentLyrics.clear();
+                firstLyricMs = -1L;
+                lyricsPanel.setBackgroundImage(null);
+                lyricsPanel.resetToIdle();
+                updatePlaybackButtons(false, false);
                 nowPlayingTitle.setText(DEFAULT_SONG_TITLE);
                 appendLog("[Dừng] Không có bài hát đang phát.");
             } else {
                 nowPlayingTitle.setText(song);
+                updatePlaybackButtons(true, true);
                 appendLog("[Phát] Đang phát: " + song);
+                if (!bgLoadedLocally && !lyricsPanel.hasBackgroundImage()) {
+                    loadLocalBackgroundAsync(song);
+                }
+                if (songActive && !currentLyrics.isEmpty()) {
+                    updateLyricsDisplay();
+                }
             }
         } else if (line.startsWith("PAUSED ")) {
             localPlaying.set(false);
             String song = line.substring(7);
             nowPlayingTitle.setText(song + " (Tạm dừng)");
+            updatePlaybackButtons(true, false);
             appendLog("[Tạm dừng] " + song);
+            if (songActive && !currentLyrics.isEmpty()) {
+                updateLyricsDisplay();
+            }
         } else if (line.startsWith("RESUMED ")) {
             String song = line.substring(8);
             nowPlayingTitle.setText(song);
+            updatePlaybackButtons(true, true);
             appendLog("[Tiếp tục] " + song);
+            if (songActive && !currentLyrics.isEmpty()) {
+                updateLyricsDisplay();
+            }
         } else {
             appendLog(line);
         }
+    }
+
+    /** Tìm và tải ảnh nền cục bộ từ songs/nen/<title>.(jpg|jpeg|png) trên luồng nền (không đơ UI). */
+    private void loadLocalBackgroundAsync(String title) {
+        final int bgReqId = bgLoadSeq.incrementAndGet();
+        bgLoadedLocally = false;
+        lyricsPanel.setBackgroundImage(null);
+        if (title == null || title.isBlank()) return;
+        new Thread(() -> {
+            Path bgFile = findLocalBackgroundFile(title);
+            if (bgFile == null) return;
+            try {
+                BufferedImage img = ImageIO.read(bgFile.toFile());
+                if (img != null && bgLoadSeq.get() == bgReqId && songActive) {
+                    bgLoadedLocally = true;
+                    SwingUtilities.invokeLater(() -> {
+                        if (bgLoadSeq.get() == bgReqId && songActive) {
+                            lyricsPanel.setBackgroundImage(img);
+                        }
+                    });
+                }
+            } catch (IOException ignored) {
+            }
+        }, "ui-bg-local").start();
+    }
+
+    /** Giải mã ảnh nền Base64 gửi từ Server trên luồng nền (dùng cho Client LAN khi không có file cục bộ). */
+    private void decodeRemoteBackgroundAsync(String base64, int bgReqId) {
+        new Thread(() -> {
+            if (bgLoadedLocally || bgLoadSeq.get() != bgReqId || !songActive) return;
+            try {
+                byte[] bytes = Base64.getDecoder().decode(base64);
+                BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
+                if (img != null && bgLoadSeq.get() == bgReqId && songActive && !bgLoadedLocally) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (bgLoadSeq.get() == bgReqId && songActive && !bgLoadedLocally) {
+                            lyricsPanel.setBackgroundImage(img);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+            }
+        }, "ui-bg-remote").start();
+    }
+
+    private static Path findLocalBackgroundFile(String title) {
+        if (title == null || title.isBlank()) return null;
+        Path nenDir = Paths.get("songs", "nen");
+        if (!Files.isDirectory(nenDir)) return null;
+        String[] exts = {".jpg", ".jpeg", ".png"};
+        for (String ext : exts) {
+            Path direct = nenDir.resolve(title + ext);
+            if (Files.isRegularFile(direct)) return direct;
+        }
+        try (Stream<Path> st = Files.list(nenDir)) {
+            return st.filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString();
+                        int dot = name.lastIndexOf('.');
+                        if (dot <= 0) return false;
+                        String base = name.substring(0, dot);
+                        String ext = name.substring(dot).toLowerCase();
+                        return base.equalsIgnoreCase(title)
+                                && (ext.equals(".jpg") || ext.equals(".jpeg") || ext.equals(".png"));
+                    })
+                    .findFirst()
+                    .orElse(null);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Fallback đọc trực tiếp file songs/<title>.lrc cục bộ nếu có. */
+    private boolean loadLocalLyricsFallback(String title) {
+        if (title == null || title.isBlank()) return false;
+        Path localLrc = Paths.get("songs", title + ".lrc");
+        if (!Files.isRegularFile(localLrc)) return false;
+        try {
+            String content = Files.readString(localLrc, StandardCharsets.UTF_8);
+            List<LyricLine> parsed = parseLrc(content);
+            if (parsed.isEmpty()) return false;
+            currentLyrics.clear();
+            currentLyrics.addAll(parsed);
+            firstLyricMs = findFirstRealLyricMs();
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /** Parse định dạng LRC ([mm:ss.xx] nội dung) thành danh sách sắp xếp tăng dần theo timestampMs. */
+    static List<LyricLine> parseLrc(String content) {
+        List<LyricLine> result = new ArrayList<>();
+        if (content == null || content.isEmpty()) return result;
+        if (content.startsWith("\uFEFF")) {
+            content = content.substring(1);
+        }
+        String[] rawLines = content.split("\\r?\\n");
+        for (String rawLine : rawLines) {
+            Matcher m = LRC_TIME_PATTERN.matcher(rawLine);
+            List<Long> timestamps = new ArrayList<>();
+            int lastEnd = 0;
+            while (m.find()) {
+                long min = Long.parseLong(m.group(1));
+                long sec = Long.parseLong(m.group(2));
+                String frac = m.group(3);
+                long fracMs = 0L;
+                if (frac != null) {
+                    if (frac.length() == 1) fracMs = Long.parseLong(frac) * 100L;
+                    else if (frac.length() == 2) fracMs = Long.parseLong(frac) * 10L;
+                    else fracMs = Long.parseLong(frac);
+                }
+                timestamps.add(min * 60_000L + sec * 1_000L + fracMs);
+                lastEnd = m.end();
+            }
+            if (!timestamps.isEmpty()) {
+                String text = rawLine.substring(lastEnd).trim();
+                if (!text.isEmpty()) {
+                    for (Long ts : timestamps) {
+                        result.add(new LyricLine(ts, text));
+                    }
+                }
+            }
+        }
+        result.sort(Comparator.comparingLong(a -> a.timestampMs));
+        return result;
+    }
+
+    /** Tìm mốc thời gian của câu hát đầu tiên thực sự (bỏ qua dòng intro 00:00 hoặc bắt đầu bằng '~'). */
+    private long findFirstRealLyricMs() {
+        for (LyricLine line : currentLyrics) {
+            String t = line.text == null ? "" : line.text.trim();
+            if (line.timestampMs > 0L && !t.isEmpty() && !t.startsWith("~")) {
+                return line.timestampMs;
+            }
+        }
+        return -1L;
+    }
+
+    /** Đồng bộ câu hát hiện tại, câu tiếp theo và đếm ngược 3 giây theo localPosBytes thực tế. */
+    private void updateLyricsDisplay() {
+        if (!songActive) return;
+        if (currentLyrics.isEmpty()) return;
+
+        long currentMs = (long) Math.max(0, localPosBytes) / AudioConfig.BYTES_PER_MS;
+        int curIdx = -1;
+        for (int i = 0; i < currentLyrics.size(); i++) {
+            if (currentLyrics.get(i).timestampMs <= currentMs) {
+                curIdx = i;
+            } else {
+                break;
+            }
+        }
+
+        String mainLine;
+        String nextLine;
+        if (curIdx < 0) {
+            LyricLine first = currentLyrics.get(0);
+            mainLine = activeSongTitle.isEmpty() ? "~ Nhạc dạo ~" : ("~ " + activeSongTitle + " ~");
+            nextLine = first.text;
+        } else {
+            LyricLine cur = currentLyrics.get(curIdx);
+            mainLine = cur.text;
+            nextLine = (curIdx + 1 < currentLyrics.size()) ? currentLyrics.get(curIdx + 1).text : "";
+        }
+
+        int countdownDots = 0;
+        long targetFirstMs = firstLyricMs;
+        if (targetFirstMs > 0L) {
+            long remainMs = targetFirstMs - currentMs;
+            if (remainMs > 2000L) {
+                countdownDots = 3;
+            } else if (remainMs > 1000L) {
+                countdownDots = 2;
+            } else if (remainMs > 0L) {
+                countdownDots = 1;
+            }
+        }
+
+        lyricsPanel.setLyricsState(mainLine, nextLine, formatMs(currentMs), countdownDots);
+    }
+
+    private static String formatMs(long ms) {
+        long totalSec = Math.max(0L, ms / 1000L);
+        return String.format("%02d:%02d", totalSec / 60L, totalSec % 60L);
     }
 
     private void sendCommand(String cmd) {
@@ -1233,6 +1523,12 @@ public class KaraokeClientUI extends JFrame {
         localMusicPcm = null;
         localSongIdx = -1;
         localPosBytes = 0;
+        songActive = false;
+        activeLyricsSongIdx = -1;
+        activeSongTitle = "";
+        firstLyricMs = -1L;
+        bgLoadSeq.incrementAndGet();
+        bgLoadedLocally = false;
         if (connected.compareAndSet(true, false)) {
             if (out != null)
                 out.println("LEAVE");
@@ -1257,6 +1553,9 @@ public class KaraokeClientUI extends JFrame {
             songIds.clear();
             librarySongs.clear();
             upNextQueue.clear();
+            currentLyrics.clear();
+            lyricsPanel.setBackgroundImage(null);
+            lyricsPanel.resetToIdle();
             rebuildSingersStrip();
             rebuildQueueUI();
             rebuildLibraryUI();
@@ -1296,13 +1595,19 @@ public class KaraokeClientUI extends JFrame {
     }
 
     private void setControlsEnabled(boolean enabled) {
-        pauseBtn.setEnabled(enabled);
-        resumeBtn.setEnabled(enabled);
-        stopBtn.setEnabled(enabled);
+        updatePlaybackButtons(false, false);
         recordBtn.setEnabled(enabled);
         micBtn.setEnabled(enabled);
         musicSlider.setEnabled(enabled);
         vocalSlider.setEnabled(enabled);
+    }
+
+    /** Cập nhật trạng thái bật/khóa cho cụm nút Tạm dừng, Tiếp tục, Dừng theo trạng thái phát nhạc. */
+    private void updatePlaybackButtons(boolean hasSong, boolean isPlaying) {
+        boolean online = connected.get();
+        pauseBtn.setEnabled(online && hasSong && isPlaying);
+        resumeBtn.setEnabled(online && hasSong && !isPlaying);
+        stopBtn.setEnabled(online && hasSong);
     }
 
     private void appendLog(String text) {
@@ -1320,23 +1625,6 @@ public class KaraokeClientUI extends JFrame {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static byte[] scaleVolume(byte[] pcm, float gain) {
-        if (gain >= 0.99f)
-            return pcm;
-        byte[] out = new byte[pcm.length];
-        for (int i = 0; i < pcm.length; i += 2) {
-            short s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
-            int scaled = Math.round(s * gain);
-            if (scaled > 32767)
-                scaled = 32767;
-            else if (scaled < -32768)
-                scaled = -32768;
-            out[i] = (byte) (scaled & 0xFF);
-            out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
-        }
-        return out;
     }
 
     // --- Các kiểu dữ liệu danh sách bài hát & hàng chờ ---
@@ -1360,6 +1648,16 @@ public class KaraokeClientUI extends JFrame {
             this.songId = songId;
             this.title = title;
             this.playing = playing;
+        }
+    }
+
+    static final class LyricLine {
+        final long timestampMs;
+        final String text;
+
+        LyricLine(long timestampMs, String text) {
+            this.timestampMs = timestampMs;
+            this.text = text;
         }
     }
 
@@ -1394,14 +1692,20 @@ public class KaraokeClientUI extends JFrame {
             MiniIconButton playRowBtn = new MiniIconButton(
                     new VectorIcon(VectorIcon.Type.PLAY, 11, Color.WHITE),
                     new Color(0, 229, 255, 190), ACCENT_CYAN, "Phát ngay");
-            MiniIconButton removeRowBtn = new MiniIconButton(
-                    new VectorIcon(VectorIcon.Type.REMOVE, 11, Color.WHITE),
-                    new Color(255, 71, 87, 175), ACCENT_RED, "Xóa khỏi hàng chờ");
-
             playRowBtn.addActionListener(e -> playQueuedSong(index));
-            removeRowBtn.addActionListener(e -> removeQueuedSong(index));
             actionBox.add(playRowBtn);
-            actionBox.add(removeRowBtn);
+
+            // Không hiển thị nút Xóa đối với bài hát đang có trạng thái [Đang phát]
+            final MiniIconButton removeRowBtn;
+            if (!playing) {
+                removeRowBtn = new MiniIconButton(
+                        new VectorIcon(VectorIcon.Type.REMOVE, 11, Color.WHITE),
+                        new Color(255, 71, 87, 175), ACCENT_RED, "Xóa khỏi hàng chờ");
+                removeRowBtn.addActionListener(e -> removeQueuedSong(index));
+                actionBox.add(removeRowBtn);
+            } else {
+                removeRowBtn = null;
+            }
             actionBox.setVisible(false);
             add(actionBox, BorderLayout.EAST);
 
@@ -1432,7 +1736,9 @@ public class KaraokeClientUI extends JFrame {
             titleLbl.addMouseListener(hoverHandler);
             actionBox.addMouseListener(hoverHandler);
             playRowBtn.addMouseListener(hoverHandler);
-            removeRowBtn.addMouseListener(hoverHandler);
+            if (removeRowBtn != null) {
+                removeRowBtn.addMouseListener(hoverHandler);
+            }
         }
 
         private void setHovered(boolean h) {
@@ -1977,109 +2283,438 @@ public class KaraokeClientUI extends JFrame {
     }
 
     /**
-     * Khung hiển thị LỜI BÀI HÁT mẫu tĩnh theo phong cách Dark Neon Studio.
+     * Khung hiển thị LYRICS đồng bộ thời gian thực với hiệu ứng trôi lên (slide-up 60fps ease-out).
      */
     static class LyricsPanel extends JPanel {
-        private static final String MAIN_LYRIC = "Đêm nay ánh đèn sân khấu bừng sáng cùng giai điệu";
-        private static final String NEXT_LYRIC = "Hòa giọng say mê qua từng nhịp nhạc vang xa...";
+        private static final String IDLE_MAIN = "Sẵn sàng hòa giọng";
+        private static final String IDLE_NEXT = "Chọn bài hát để chạy lời đồng bộ theo nhạc nền";
+        private static final String NO_LYRICS_MAIN = "Chưa có lời cho bài hát này";
+        private static final String NO_LYRICS_NEXT = "Bạn vẫn có thể hát theo nhạc nền bình thường";
+        private static final long ANIM_DURATION_MS = 320L;
+
+        private String exitingText = "";
+        private String mainText = IDLE_MAIN;
+        private String nextText = IDLE_NEXT;
+        private boolean activeLyric = false;
+        private int countdownDots = 0;
+
+        private boolean animating = false;
+        private long animStartNanos = 0L;
+        private float animProgress = 1f;
+
+        private BufferedImage backgroundImage;
+        private BufferedImage scaledBgCache;
+        private int cachedBgW = -1;
+        private int cachedBgH = -1;
+
+        private final JLabel timeLabel = new JLabel("");
+        private final Timer animTimer;
 
         LyricsPanel() {
             setOpaque(false);
             setLayout(new BorderLayout());
-            setBorder(new EmptyBorder(12, 18, 14, 18));
+            setBorder(new EmptyBorder(12, 18, 12, 18));
 
             JPanel header = new JPanel(new BorderLayout());
             header.setOpaque(false);
-            JLabel lbl = new JLabel("LỜI BÀI HÁT");
+            JLabel lbl = new JLabel("LYRICS");
             lbl.setFont(new Font("Segoe UI", Font.BOLD, 11));
             lbl.setForeground(ACCENT_PINK);
             header.add(lbl, BorderLayout.WEST);
 
-            JPanel dots = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 2));
-            dots.setOpaque(false);
-            dots.add(new StatusDot(ACCENT_PINK, 6));
-            dots.add(new StatusDot(ACCENT_PURPLE, 6));
-            dots.add(new StatusDot(ACCENT_CYAN, 6));
-            header.add(dots, BorderLayout.EAST);
+            JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 2));
+            rightHeader.setOpaque(false);
+            timeLabel.setFont(new Font("Consolas", Font.BOLD, 11));
+            timeLabel.setForeground(ACCENT_CYAN);
+            rightHeader.add(timeLabel);
+            rightHeader.add(new StatusDot(ACCENT_PINK, 6));
+            rightHeader.add(new StatusDot(ACCENT_PURPLE, 6));
+            rightHeader.add(new StatusDot(ACCENT_CYAN, 6));
+            header.add(rightHeader, BorderLayout.EAST);
             add(header, BorderLayout.NORTH);
 
             JPanel center = new JPanel() {
                 @Override
                 protected void paintComponent(Graphics g) {
                     super.paintComponent(g);
-                    Graphics2D g2 = (Graphics2D) g.create();
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                    g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-
-                    int w = getWidth();
-                    int h = getHeight();
-                    int mainY = (int) (h * 0.44);
-
-                    // Dòng lời chính to, sáng màu trắng ở giữa kèm hiệu ứng ánh sáng nhẹ
-                    int fontSize = 21;
-                    Font mainFont = new Font("Segoe UI", Font.BOLD, fontSize);
-                    FontMetrics fmMain = g2.getFontMetrics(mainFont);
-                    while (fontSize > 15 && fmMain.stringWidth(MAIN_LYRIC) > w - 28) {
-                        fontSize--;
-                        mainFont = new Font("Segoe UI", Font.BOLD, fontSize);
-                        fmMain = g2.getFontMetrics(mainFont);
-                    }
-                    g2.setFont(mainFont);
-                    int mainW = fmMain.stringWidth(MAIN_LYRIC);
-                    int mainX = Math.max(12, (w - mainW) / 2);
-
-                    g2.setColor(new Color(0, 229, 255, 55));
-                    g2.drawString(MAIN_LYRIC, mainX, mainY + 2);
-                    g2.setColor(Color.WHITE);
-                    g2.drawString(MAIN_LYRIC, mainX, mainY);
-
-                    // Dòng tiếp theo nhỏ hơn, mờ hơn ở dưới
-                    Font nextFont = new Font("Segoe UI", Font.PLAIN, 14);
-                    g2.setFont(nextFont);
-                    FontMetrics fmNext = g2.getFontMetrics();
-                    int nextW = fmNext.stringWidth(NEXT_LYRIC);
-                    int nextX = Math.max(12, (w - nextW) / 2);
-                    int nextY = mainY + 34;
-                    g2.setColor(TEXT_MUTED);
-                    g2.drawString(NEXT_LYRIC, nextX, nextY);
-
-                    // Thanh tiến độ trang trí với gradient hồng -> xanh cyan
-                    int barW = Math.min(340, Math.max(180, w - 120));
-                    int barH = 5;
-                    int barX = (w - barW) / 2;
-                    int barY = Math.min(h - 26, nextY + 24);
-                    g2.setColor(new Color(42, 48, 74));
-                    g2.fillRoundRect(barX, barY, barW, barH, barH, barH);
-
-                    int activeW = (int) (barW * 0.46);
-                    GradientPaint barGrad = new GradientPaint(barX, barY, ACCENT_PINK, barX + activeW, barY, ACCENT_CYAN);
-                    g2.setPaint(barGrad);
-                    g2.fillRoundRect(barX, barY, activeW, barH, barH, barH);
-
-                    // Chấm sáng tại vị trí thanh tiến độ
-                    g2.setColor(new Color(0, 229, 255, 90));
-                    g2.fillOval(barX + activeW - 6, barY - 4, 13, 13);
-                    g2.setColor(Color.WHITE);
-                    g2.fillOval(barX + activeW - 3, barY - 1, 7, 7);
-
-                    // Hàng chấm trang trí phía dưới thanh tiến độ
-                    int dotCount = 5;
-                    int dotGap = 14;
-                    int totalDotsW = (dotCount - 1) * dotGap;
-                    int dotStartX = (w - totalDotsW) / 2;
-                    int dotY = barY + 14;
-                    for (int i = 0; i < dotCount; i++) {
-                        boolean active = i <= 2;
-                        g2.setColor(active ? (i == 2 ? ACCENT_CYAN : ACCENT_PINK) : new Color(64, 72, 102));
-                        int r = (i == 2) ? 6 : 4;
-                        g2.fillOval(dotStartX + i * dotGap - r / 2, dotY - r / 2, r, r);
-                    }
-
-                    g2.dispose();
+                    paintLyricsCanvas((Graphics2D) g, getWidth(), getHeight());
                 }
             };
             center.setOpaque(false);
             add(center, BorderLayout.CENTER);
+
+            animTimer = new Timer(16, e -> {
+                if (!animating) {
+                    ((Timer) e.getSource()).stop();
+                    return;
+                }
+                float elapsedMs = (System.nanoTime() - animStartNanos) / 1_000_000f;
+                animProgress = Math.min(1f, elapsedMs / ANIM_DURATION_MS);
+                if (animProgress >= 1f) {
+                    animating = false;
+                    exitingText = "";
+                    ((Timer) e.getSource()).stop();
+                }
+                repaint();
+            });
+        }
+
+        void setBackgroundImage(BufferedImage img) {
+            this.backgroundImage = img;
+            this.scaledBgCache = null;
+            this.cachedBgW = -1;
+            this.cachedBgH = -1;
+            repaint();
+        }
+
+        boolean hasBackgroundImage() {
+            return backgroundImage != null;
+        }
+
+        private void paintLyricsCanvas(Graphics g, int w, int h) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+
+            // Chừa lề tổng 48px (24px mỗi bên) và ép mọi câu hát hiển thị trên 1 hàng duy nhất
+            int maxLineW = Math.max(140, w - 48);
+            boolean hasNext = nextText != null && !nextText.isEmpty();
+            boolean hasPhoto = backgroundImage != null;
+            boolean showCountdown = activeLyric && countdownDots > 0 && mainText != null && !mainText.isEmpty();
+
+            float dotSize = 15f;
+            float dotGap = 10f;
+            float dotsToTextGap = 15f; // Chấm cuối cùng cách mép trái dòng chữ chính 15px (14-16px)
+            float dotsBlockW = showCountdown ? (countdownDots * dotSize + (countdownDots - 1) * dotGap) : 0f;
+            int maxMainW = showCountdown
+                    ? Math.max(120, w - 32 - (int) Math.ceil(dotsBlockW + dotsToTextGap))
+                    : maxLineW;
+
+            float e = animating ? easeOutCubic(animProgress) : 1f;
+
+            // Câu chính: tự co cỡ chữ từ tối đa 24pt xuống tối thiểu 13pt để nằm gọn trên 1 hàng duy nhất
+            float targetMainSize = computeSingleLineFitSize(g2, mainText, activeLyric ? 24 : 19, 13, Font.BOLD, maxMainW);
+            // Câu kế tiếp: tự co cỡ chữ từ tối đa 15pt xuống tối thiểu 11pt để nằm gọn trên 1 hàng duy nhất
+            float targetNextSize = computeSingleLineFitSize(g2, nextText, 15, 11, Font.PLAIN, maxLineW);
+            float activeSize = animating
+                    ? lerp(Math.min(targetNextSize + 1f, targetMainSize), targetMainSize, e)
+                    : targetMainSize;
+
+            // Đặt cụm lời hát xuống khu vực 1/3 phía dưới khung LYRICS (~24-28px cách mép dưới) để không che mặt ca sĩ
+            float gapMainNext = Math.max(30f, Math.min(38f, h * 0.14f));
+            float centerY;
+            float nextCenterY;
+            if (activeLyric || hasPhoto) {
+                nextCenterY = h - 20f; // LyricsPanel có bottom padding 12px -> câu kế tiếp cách mép dưới ~26px
+                centerY = hasNext ? (nextCenterY - gapMainNext) : (h - 34f);
+            } else {
+                centerY = hasNext ? (h * 0.45f) : (h * 0.50f);
+                nextCenterY = Math.min(h - 18f, centerY + gapMainNext);
+            }
+            float travelDist = Math.max(30f, nextCenterY - centerY);
+
+            // 1. Câu cũ (vừa hát xong): trôi nhẹ lên trên & mờ dần về 0 trên 1 hàng duy nhất
+            if (animating && exitingText != null && !exitingText.isEmpty()) {
+                float exitAlpha = (1f - e) * 0.72f;
+                if (exitAlpha > 0.01f) {
+                    float exitBaseSize = computeSingleLineFitSize(g2, exitingText, 24, 13, Font.BOLD, maxLineW);
+                    float exitSize = lerp(exitBaseSize, Math.max(12f, exitBaseSize * 0.86f), e);
+                    Font exitFont = new Font("Segoe UI", Font.BOLD, Math.round(exitSize));
+                    float exitY = lerp(centerY, centerY - travelDist * 0.95f, e);
+                    Color exitColor = blendColor(TEXT_PRIMARY, TEXT_MUTED, e);
+                    drawOutlinedLine(g2, exitingText, exitFont, exitColor, exitAlpha, false, hasPhoto, w, exitY);
+                }
+            }
+
+            // 2. Câu mới (đang hát): từ vị trí dòng dưới trôi mượt lên cụm đáy, lớn dần với viền neon hồng-xanh
+            Font activeFont = new Font("Segoe UI", Font.BOLD, Math.max(13, Math.round(activeSize)));
+            float activeY = animating ? lerp(nextCenterY, centerY, e) : centerY;
+            float activeAlpha = animating ? lerp(0.55f, 1.0f, e) : 1.0f;
+            Color activeColor = activeLyric
+                    ? (animating ? blendColor(TEXT_MUTED, Color.WHITE, e) : Color.WHITE)
+                    : TEXT_PRIMARY;
+
+            if (showCountdown) {
+                FontMetrics fmActive = g2.getFontMetrics(activeFont);
+                float mainLw = fmActive.stringWidth(mainText);
+                // Căn giữa dòng chính, đồng thời đẩy nhẹ sang phải nếu cần để cụm 3 chấm bên trái không bao giờ tràn mép
+                float minTextX = 14f + dotsBlockW + dotsToTextGap;
+                float textX = Math.max(minTextX, (w - mainLw) / 2f);
+                float dotsStartX = textX - dotsToTextGap - dotsBlockW;
+                drawCountdownDots(g2, dotsStartX, activeY, countdownDots, dotSize, dotGap);
+                drawOutlinedLineAt(g2, mainText, activeFont, activeColor, activeAlpha, activeLyric, hasPhoto, textX, activeY);
+            } else {
+                drawOutlinedLine(g2, mainText, activeFont, activeColor, activeAlpha, activeLyric, hasPhoto, w, activeY);
+            }
+
+            // 3. Câu kế tiếp (chuẩn bị hát): hiện mượt ở phía dưới câu chính trên 1 hàng duy nhất
+            if (hasNext) {
+                Font nextFont = new Font("Segoe UI", Font.PLAIN, Math.round(targetNextSize));
+                float nextY = animating ? lerp(nextCenterY + travelDist * 0.50f, nextCenterY, e) : nextCenterY;
+                float nextAlpha = animating ? lerp(0.0f, 0.92f, e) : 0.92f;
+                Color nextColor = hasPhoto ? new Color(228, 236, 252) : TEXT_MUTED;
+                if (nextAlpha > 0.01f) {
+                    drawOutlinedLine(g2, nextText, nextFont, nextColor, nextAlpha, false, true, w, nextY);
+                }
+            }
+
+            g2.dispose();
+        }
+
+        /** Vẽ 1..3 chấm tròn xanh dương sáng nằm ngang hàng (căn giữa dọc) bên trái dòng lời chính. */
+        private static void drawCountdownDots(Graphics2D g2, float startX, float centerY, int count,
+                                              float dotSize, float dotGap) {
+            float dotY = centerY - dotSize / 2f;
+            Color dotBlue = new Color(30, 144, 255); // #1E90FF xanh dương sáng
+            Color glowBlue = new Color(56, 182, 255);
+            Stroke oldStroke = g2.getStroke();
+
+            for (int i = 0; i < count; i++) {
+                float dx = startX + i * (dotSize + dotGap);
+
+                // Quầng phát sáng xanh dương bên ngoài
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.42f));
+                g2.setColor(glowBlue);
+                g2.fill(new Ellipse2D.Float(dx - 4f, dotY - 4f, dotSize + 8f, dotSize + 8f));
+
+                // Viền tối mảnh giúp chấm tròn nổi rõ ngay cả trên vùng ảnh sáng
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.85f));
+                g2.setColor(new Color(10, 14, 26));
+                g2.setStroke(new BasicStroke(1.8f));
+                g2.draw(new Ellipse2D.Float(dx, dotY, dotSize, dotSize));
+
+                // Lõi chấm xanh dương sáng
+                g2.setComposite(AlphaComposite.SrcOver);
+                g2.setColor(dotBlue);
+                g2.fill(new Ellipse2D.Float(dx, dotY, dotSize, dotSize));
+
+                // Điểm sáng nhẹ ở tâm tạo độ bóng nổi khối
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.72f));
+                g2.setColor(new Color(210, 238, 255));
+                g2.fill(new Ellipse2D.Float(dx + 3.8f, dotY + 3.2f, 4.8f, 4.8f));
+            }
+            g2.setStroke(oldStroke);
+            g2.setComposite(AlphaComposite.SrcOver);
+        }
+
+        /**
+         * Vẽ chữ căn giữa 1 hàng bằng GlyphVector.getOutline(...) với viền neon (câu chính) hoặc viền tối mảnh (câu phụ).
+         */
+        private static void drawOutlinedLine(Graphics2D g2, String text, Font font, Color fillColor,
+                                             float alpha, boolean neonOutline, boolean darkOutline,
+                                             int width, float centerY) {
+            if (text == null || text.isEmpty() || alpha <= 0.01f) return;
+            g2.setFont(font);
+            FontMetrics fm = g2.getFontMetrics();
+            float lx = (width - fm.stringWidth(text)) / 2f;
+            drawOutlinedLineAt(g2, text, font, fillColor, alpha, neonOutline, darkOutline, lx, centerY);
+        }
+
+        private static void drawOutlinedLineAt(Graphics2D g2, String text, Font font, Color fillColor,
+                                               float alpha, boolean neonOutline, boolean darkOutline,
+                                               float lx, float centerY) {
+            if (text == null || text.isEmpty() || alpha <= 0.01f) return;
+            g2.setFont(font);
+            FontMetrics fm = g2.getFontMetrics();
+            float baselineY = centerY - fm.getHeight() / 2f + fm.getAscent();
+            float lw = fm.stringWidth(text);
+
+            GlyphVector gv = font.layoutGlyphVector(
+                    g2.getFontRenderContext(), text.toCharArray(), 0, text.length(), Font.LAYOUT_LEFT_TO_RIGHT);
+            Shape outline = gv.getOutline(lx, baselineY);
+            Stroke oldStroke = g2.getStroke();
+
+            if (neonOutline) {
+                GradientPaint neonGrad = new GradientPaint(
+                        lx, baselineY, ACCENT_PINK,
+                        lx + Math.max(1f, lw), baselineY, ACCENT_CYAN);
+
+                // Bóng tối nhẹ bên dưới giúp viền neon tách bạch trên vùng ảnh sáng
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, alpha * 0.45f)));
+                g2.setColor(new Color(8, 10, 18));
+                g2.setStroke(new BasicStroke(5.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.draw(gv.getOutline(lx, baselineY + 1.5f));
+
+                // Lớp phát sáng ngoài (outer glow neon hồng -> xanh cyan, alpha ~110)
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, alpha * (110f / 255f))));
+                g2.setPaint(neonGrad);
+                g2.setStroke(new BasicStroke(4.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.draw(outline);
+
+                // Lớp viền neon sắc nét (gradient hồng #FF2E93 -> xanh cyan #00E5FF)
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, alpha * 0.96f)));
+                g2.setPaint(neonGrad);
+                g2.setStroke(new BasicStroke(2.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.draw(outline);
+
+                // Lớp chữ trắng sáng sắc nét bên trong
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.max(0f, Math.min(1f, alpha))));
+                g2.setColor(fillColor);
+                g2.fill(outline);
+            } else {
+                if (darkOutline) {
+                    // Ánh cyan nhẹ giúp câu kế tiếp hài hòa với phong cách Dark Neon
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, alpha * 0.22f)));
+                    g2.setColor(ACCENT_CYAN);
+                    g2.setStroke(new BasicStroke(2.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.draw(outline);
+
+                    // Viền tối mảnh sắc nét (alpha ~180, nét 1.5f) để nổi rõ trên nền ảnh sáng
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, alpha * (180f / 255f))));
+                    g2.setColor(new Color(10, 12, 20));
+                    g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.draw(outline);
+                }
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.max(0f, Math.min(1f, alpha))));
+                g2.setColor(fillColor);
+                g2.fill(outline);
+            }
+
+            g2.setStroke(oldStroke);
+            g2.setComposite(AlphaComposite.SrcOver);
+        }
+
+        private static float computeSingleLineFitSize(Graphics2D g2, String text, int maxSize, int minSize,
+                                                      int style, int maxWidth) {
+            if (text == null || text.isEmpty()) return maxSize;
+            int size = maxSize;
+            while (size > minSize) {
+                Font f = new Font("Segoe UI", style, size);
+                FontMetrics fm = g2.getFontMetrics(f);
+                if (fm.stringWidth(text) <= maxWidth) break;
+                size--;
+            }
+            return size;
+        }
+
+        private static float easeOutCubic(float t) {
+            float inv = 1f - Math.max(0f, Math.min(1f, t));
+            return 1f - inv * inv * inv;
+        }
+
+        private static float lerp(float a, float b, float t) {
+            return a + (b - a) * t;
+        }
+
+        private static Color blendColor(Color a, Color b, float t) {
+            float clamped = Math.max(0f, Math.min(1f, t));
+            int r = Math.round(a.getRed() + (b.getRed() - a.getRed()) * clamped);
+            int g = Math.round(a.getGreen() + (b.getGreen() - a.getGreen()) * clamped);
+            int bl = Math.round(a.getBlue() + (b.getBlue() - a.getBlue()) * clamped);
+            return new Color(r, g, bl);
+        }
+
+        void setLyricsState(String main, String next, String formattedTime, int dots) {
+            String safeMain = (main == null || main.isBlank()) ? IDLE_MAIN : main;
+            String safeNext = next == null ? "" : next;
+            int safeDots = Math.max(0, Math.min(3, dots));
+            if (formattedTime != null && !formattedTime.equals(timeLabel.getText())) {
+                timeLabel.setText(formattedTime);
+            }
+
+            boolean mainChanged = !safeMain.equals(this.mainText);
+            boolean nextChanged = !safeNext.equals(this.nextText);
+            boolean dotsChanged = (safeDots != this.countdownDots);
+            boolean wasActive = this.activeLyric;
+
+            if (mainChanged) {
+                this.exitingText = wasActive ? this.mainText : "";
+                this.mainText = safeMain;
+                this.nextText = safeNext;
+                this.countdownDots = safeDots;
+                this.activeLyric = true;
+                this.animStartNanos = System.nanoTime();
+                this.animProgress = 0f;
+                this.animating = true;
+                animTimer.start();
+                repaint();
+            } else if (nextChanged || dotsChanged || !wasActive) {
+                this.nextText = safeNext;
+                this.countdownDots = safeDots;
+                this.activeLyric = true;
+                repaint();
+            }
+        }
+
+        void setLoadingLyrics() {
+            stopAnimation();
+            this.mainText = "Đang tải lời bài hát...";
+            this.nextText = "";
+            this.countdownDots = 0;
+            this.activeLyric = false;
+            this.timeLabel.setText("");
+            repaint();
+        }
+
+        void setNoLyrics() {
+            stopAnimation();
+            this.mainText = NO_LYRICS_MAIN;
+            this.nextText = NO_LYRICS_NEXT;
+            this.countdownDots = 0;
+            this.activeLyric = false;
+            this.timeLabel.setText("");
+            repaint();
+        }
+
+        void resetToIdle() {
+            stopAnimation();
+            this.mainText = IDLE_MAIN;
+            this.nextText = IDLE_NEXT;
+            this.countdownDots = 0;
+            this.activeLyric = false;
+            this.timeLabel.setText("");
+            repaint();
+        }
+
+        int getCountdownDots() {
+            return countdownDots;
+        }
+
+        private void stopAnimation() {
+            animTimer.stop();
+            this.animating = false;
+            this.animProgress = 1f;
+            this.exitingText = "";
+        }
+
+        String getMainText() {
+            return mainText;
+        }
+
+        String getNextText() {
+            return nextText;
+        }
+
+        private BufferedImage getScaledCoverBg(int w, int h) {
+            BufferedImage src = this.backgroundImage;
+            if (src == null || w <= 0 || h <= 0) return null;
+            if (scaledBgCache != null && cachedBgW == w && cachedBgH == h) {
+                return scaledBgCache;
+            }
+            int imgW = src.getWidth();
+            int imgH = src.getHeight();
+            if (imgW <= 0 || imgH <= 0) return null;
+
+            // Vẽ ảnh theo kiểu Cover (Aspect Fill) phủ kín 100% khung, lệch nhẹ lên trên để không cắt đầu/mặt ca sĩ
+            double scale = Math.max((double) w / imgW, (double) h / imgH);
+            int drawW = (int) Math.ceil(imgW * scale);
+            int drawH = (int) Math.ceil(imgH * scale);
+            int drawX = (w - drawW) / 2;
+            int drawY = (h - drawH) / 3;
+
+            BufferedImage cache = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D cg = cache.createGraphics();
+            cg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            cg.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            cg.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            cg.drawImage(src, drawX, drawY, drawW, drawH, null);
+            cg.dispose();
+
+            scaledBgCache = cache;
+            cachedBgW = w;
+            cachedBgH = h;
+            return cache;
         }
 
         @Override
@@ -2088,11 +2723,32 @@ public class KaraokeClientUI extends JFrame {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             int w = getWidth();
             int h = getHeight();
-            GradientPaint bg = new GradientPaint(0, 0, new Color(15, 18, 32), w, h, new Color(25, 16, 40));
-            g2.setPaint(bg);
-            g2.fill(new RoundRectangle2D.Float(0, 0, w, h, 18, 18));
-            g2.setColor(new Color(255, 46, 147, 50));
-            g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 18, 18));
+            RoundRectangle2D.Float cardShape = new RoundRectangle2D.Float(0, 0, w, h, 18, 18);
+
+            BufferedImage coverBg = getScaledCoverBg(w, h);
+            if (coverBg != null) {
+                Shape oldClip = g2.getClip();
+                g2.setClip(cardShape);
+                g2.drawImage(coverBg, 0, 0, null);
+                // Lớp phủ nhẹ phía trên giữ ảnh sáng rõ + dải gradient tối dịu ở 1/3 đáy để lời nổi bật
+                g2.setColor(new Color(13, 15, 23, 62));
+                g2.fillRect(0, 0, w, h);
+                int gradStartY = (int) (h * 0.45f);
+                GradientPaint bottomScrim = new GradientPaint(
+                        0, gradStartY, new Color(11, 13, 21, 0),
+                        0, h, new Color(11, 13, 21, 145));
+                g2.setPaint(bottomScrim);
+                g2.fillRect(0, gradStartY, w, h - gradStartY);
+                g2.setClip(oldClip);
+                g2.setColor(new Color(255, 46, 147, 78));
+                g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 18, 18));
+            } else {
+                GradientPaint bg = new GradientPaint(0, 0, new Color(15, 18, 32), w, h, new Color(25, 16, 40));
+                g2.setPaint(bg);
+                g2.fill(cardShape);
+                g2.setColor(new Color(255, 46, 147, 50));
+                g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 18, 18));
+            }
             g2.dispose();
             super.paintComponent(g);
         }
@@ -2138,19 +2794,24 @@ public class KaraokeClientUI extends JFrame {
             int w = getWidth();
             int h = getHeight();
             g2.setColor(new Color(18, 22, 36));
-            g2.fill(new RoundRectangle2D.Float(0, 0, w, h, 12, 12));
+            g2.fill(new RoundRectangle2D.Float(0, 0, w, h, 10, 10));
+
+            int padY = Math.max(3, Math.min(6, h / 6));
+            int maxBarH = Math.max(4, h - padY * 2);
+            int minBarH = Math.max(3, Math.min(5, maxBarH / 4));
 
             int gap = 4;
-            int barW = Math.max(4, (w - 24 - (bars.length - 1) * gap) / bars.length);
+            int barW = Math.max(3, (w - 16 - (bars.length - 1) * gap) / bars.length);
             int totalW = bars.length * barW + (bars.length - 1) * gap;
             int startX = (w - totalW) / 2;
             for (int i = 0; i < bars.length; i++) {
-                int barH = Math.max(6, (int) (bars[i] * (h - 24)));
+                int barH = Math.max(minBarH, Math.min(maxBarH, Math.round(minBarH + bars[i] * (maxBarH - minBarH))));
                 int x = startX + i * (barW + gap);
                 int y = (h - barH) / 2;
+                int arc = Math.min(barW, barH);
                 GradientPaint gp = new GradientPaint(x, y, ACCENT_PINK, x, y + barH, ACCENT_CYAN);
                 g2.setPaint(gp);
-                g2.fill(new RoundRectangle2D.Float(x, y, barW, barH, 6, 6));
+                g2.fill(new RoundRectangle2D.Float(x, y, barW, barH, arc, arc));
             }
             g2.dispose();
         }
