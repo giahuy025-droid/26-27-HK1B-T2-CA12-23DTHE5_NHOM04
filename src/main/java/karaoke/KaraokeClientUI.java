@@ -138,6 +138,14 @@ public final class KaraokeClientUI extends JFrame {
     private volatile int sessionToken = 0;
     private volatile String currentRoom = "default";
     private volatile String currentHost;
+    private volatile String loggedInAccount = null;
+
+    // Theo dõi điểm hát theo năng lượng giọng nói từ micro trong suốt bài hát
+    private final Object scoreLock = new Object();
+    private long singTotalFrames = 0;
+    private long singActiveFrames = 0;
+    private double singAvgAmpSum = 0;
+    private String scoringSongTitle = "";
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
     private final JitterBuffer jitterBuffer = new JitterBuffer();
@@ -488,6 +496,8 @@ public final class KaraokeClientUI extends JFrame {
     private void initListeners() {
         roomsBtn.addActionListener(e -> showRoomConfigDialog(false));
         createRoomBtn.addActionListener(e -> showRoomConfigDialog(true));
+        accountBtn.addActionListener(e -> showAccountDialog());
+        friendsBtn.addActionListener(e -> showFriendsDialog());
         connectBtn.addActionListener(e -> {
             if (connected.get()) {
                 disconnect();
@@ -777,6 +787,387 @@ public final class KaraokeClientUI extends JFrame {
         picker.pack();
         picker.setLocationRelativeTo(owner != null ? owner : this);
         picker.setVisible(true);
+    }
+
+    // --- Hộp thoại TÀI KHOẢN & BẠN BÈ ---
+
+    private String sendQuickTcpRequest(String command) throws IOException {
+        String host = hostField.getText().trim();
+        if (host.isEmpty()) host = "127.0.0.1";
+        try (Socket s = new Socket(host, Protocol.TCP_PORT);
+             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+             PrintWriter o = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true)) {
+            o.println(command);
+            return in.readLine();
+        }
+    }
+
+    private void showAccountDialog() {
+        JDialog dialog = new JDialog(this, "Tài khoản ca sĩ", true);
+        dialog.setResizable(false);
+
+        JPanel wrapper = new JPanel(new BorderLayout(0, 12));
+        wrapper.setBackground(BG_DARK);
+        wrapper.setBorder(new EmptyBorder(16, 18, 16, 18));
+
+        CardLayout cardLayout = new CardLayout();
+        JPanel cards = new JPanel(cardLayout);
+        cards.setOpaque(false);
+
+        // --- CARD 1: AUTH (Chưa đăng nhập) ---
+        JPanel authCard = new JPanel(new BorderLayout(0, 12));
+        authCard.setOpaque(false);
+
+        JPanel authHead = new JPanel(new BorderLayout(0, 4));
+        authHead.setOpaque(false);
+        JLabel authTitle = new JLabel("ĐĂNG NHẬP / ĐĂNG KÝ TÀI KHOẢN");
+        authTitle.setFont(new Font("Segoe UI", Font.BOLD, 15));
+        authTitle.setForeground(ACCENT_PINK);
+        JLabel authSub = new JLabel("Đăng nhập để lưu lịch sử bài đã hát và điểm số");
+        authSub.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        authSub.setForeground(TEXT_MUTED);
+        authHead.add(authTitle, BorderLayout.NORTH);
+        authHead.add(authSub, BorderLayout.SOUTH);
+        authCard.add(authHead, BorderLayout.NORTH);
+
+        RoundedPanel formCard = new RoundedPanel(14, BG_CARD);
+        formCard.setLayout(new GridBagLayout());
+        formCard.setBorder(new EmptyBorder(14, 16, 14, 16));
+        JTextField userField = createStyledField(nameField.getText().trim(), 18);
+        JPasswordField passwordField = createStyledPasswordField(18);
+        addDialogFormRow(formCard, 0, "Tài khoản", userField);
+        addDialogFormRow(formCard, 1, "Mật khẩu", passwordField);
+        authCard.add(formCard, BorderLayout.CENTER);
+
+        JPanel authFooter = new JPanel(new BorderLayout(8, 0));
+        authFooter.setOpaque(false);
+        JLabel authFeedback = new JLabel(" ");
+        authFeedback.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        authFeedback.setForeground(ACCENT_CYAN);
+        authFooter.add(authFeedback, BorderLayout.NORTH);
+
+        JPanel authBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 6));
+        authBtns.setOpaque(false);
+        NeonButton regBtn = new NeonButton("Đăng ký", BG_CARD_ALT);
+        NeonButton loginBtn = new NeonButton("Đăng nhập", ACCENT_PINK);
+        NeonButton authCloseBtn = new NeonButton("Đóng", BG_CARD_ALT);
+        authCloseBtn.addActionListener(e -> dialog.dispose());
+        authBtns.add(regBtn);
+        authBtns.add(loginBtn);
+        authBtns.add(authCloseBtn);
+        authFooter.add(authBtns, BorderLayout.SOUTH);
+        authCard.add(authFooter, BorderLayout.SOUTH);
+
+        // --- CARD 2: PROFILE (Đã đăng nhập: Tên + Danh sách bài đã hát & điểm) ---
+        JPanel profileCard = new JPanel(new BorderLayout(0, 12));
+        profileCard.setOpaque(false);
+
+        JPanel profHead = new JPanel(new BorderLayout(0, 4));
+        profHead.setOpaque(false);
+        JLabel profNameLbl = new JLabel("Tài khoản");
+        profNameLbl.setFont(new Font("Segoe UI", Font.BOLD, 16));
+        profNameLbl.setForeground(ACCENT_GREEN);
+        JLabel profSummaryLbl = new JLabel("Đang tải lịch sử hát...");
+        profSummaryLbl.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        profSummaryLbl.setForeground(TEXT_SECONDARY);
+        profHead.add(profNameLbl, BorderLayout.NORTH);
+        profHead.add(profSummaryLbl, BorderLayout.SOUTH);
+        profileCard.add(profHead, BorderLayout.NORTH);
+
+        DefaultListModel<HistoryEntry> historyModel = new DefaultListModel<>();
+        JList<HistoryEntry> historyList = new JList<>(historyModel);
+        historyList.setBackground(BG_INNER);
+        historyList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        historyList.setCellRenderer(new HistoryCellRenderer());
+        historyList.setFixedCellHeight(42);
+        JScrollPane histScroll = wrapScroll(historyList);
+        histScroll.setPreferredSize(new Dimension(430, 215));
+        profileCard.add(histScroll, BorderLayout.CENTER);
+
+        JPanel profBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        profBtns.setOpaque(false);
+        NeonButton refreshHistBtn = new NeonButton("Làm mới", BG_CARD_ALT);
+        NeonButton logoutBtn = new NeonButton("Đăng xuất", BG_CARD_ALT);
+        NeonButton profCloseBtn = new NeonButton("Đóng", ACCENT_PINK);
+        profCloseBtn.addActionListener(e -> dialog.dispose());
+        profBtns.add(refreshHistBtn);
+        profBtns.add(logoutBtn);
+        profBtns.add(profCloseBtn);
+        profileCard.add(profBtns, BorderLayout.SOUTH);
+
+        cards.add(authCard, "AUTH");
+        cards.add(profileCard, "PROFILE");
+        wrapper.add(cards, BorderLayout.CENTER);
+
+        Runnable loadProfileHistory = () -> {
+            String acc = loggedInAccount;
+            if (acc == null) return;
+            profNameLbl.setText("Ca sĩ: " + acc + (connected.get() ? ("  •  Phòng: " + currentRoom) : ""));
+            profSummaryLbl.setText("Đang tải danh sách bài đã hát...");
+            new Thread(() -> {
+                try {
+                    String resp = sendQuickTcpRequest(Protocol.CMD_HISTORY + " " + acc);
+                    SwingUtilities.invokeLater(() -> {
+                        historyModel.clear();
+                        int sum = 0;
+                        if (resp != null && resp.startsWith("HISTORYLIST ")) {
+                            String raw = resp.substring(12).trim();
+                            if (!raw.isEmpty()) {
+                                for (String item : raw.split(";")) {
+                                    String[] p = item.split("\\|", 3);
+                                    if (p.length == 3) {
+                                        try {
+                                            String time = p[0];
+                                            int score = Integer.parseInt(p[1]);
+                                            String song = new String(Base64.getDecoder().decode(p[2]), StandardCharsets.UTF_8);
+                                            historyModel.addElement(new HistoryEntry(song, time, score));
+                                            sum += score;
+                                        } catch (Exception ignored) {
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (historyModel.isEmpty()) {
+                            profSummaryLbl.setText("Chưa có bài hát nào được ghi nhận điểm");
+                        } else {
+                            double avg = (double) sum / historyModel.size();
+                            profSummaryLbl.setText(String.format("Đã hát: %d bài  |  Điểm trung bình: %.1f/100",
+                                    historyModel.size(), avg));
+                        }
+                    });
+                } catch (IOException ex) {
+                    SwingUtilities.invokeLater(() -> profSummaryLbl.setText("Không tải được lịch sử: " + ex.getMessage()));
+                }
+            }, "ui-history").start();
+        };
+
+        refreshHistBtn.addActionListener(e -> loadProfileHistory.run());
+        logoutBtn.addActionListener(e -> {
+            loggedInAccount = null;
+            accountBtn.setText("Tài khoản");
+            authFeedback.setForeground(ACCENT_ORANGE);
+            authFeedback.setText("Đã đăng xuất tài khoản.");
+            cardLayout.show(cards, "AUTH");
+            dialog.pack();
+            dialog.setLocationRelativeTo(this);
+        });
+
+        java.util.function.Consumer<Boolean> submitAuth = isRegister -> {
+            String u = userField.getText().trim().replaceAll("\\s+", "_");
+            String p = new String(passwordField.getPassword()).trim();
+            if (u.isEmpty() || p.isEmpty()) {
+                authFeedback.setForeground(ACCENT_ORANGE);
+                authFeedback.setText("Vui lòng nhập đầy đủ tài khoản và mật khẩu.");
+                return;
+            }
+            regBtn.setEnabled(false);
+            loginBtn.setEnabled(false);
+            authFeedback.setForeground(ACCENT_CYAN);
+            authFeedback.setText(isRegister ? "Đang đăng ký..." : "Đang đăng nhập...");
+            String cmd = (isRegister ? Protocol.CMD_REGISTER : Protocol.CMD_LOGIN) + " " + u + " " + p;
+            new Thread(() -> {
+                try {
+                    String resp = sendQuickTcpRequest(cmd);
+                    SwingUtilities.invokeLater(() -> {
+                        regBtn.setEnabled(true);
+                        loginBtn.setEnabled(true);
+                        if (resp != null && (resp.startsWith("REGISTERED ") || resp.startsWith("LOGGED_IN "))) {
+                            String acc = resp.split("\\s+", 2)[1].trim();
+                            loggedInAccount = acc;
+                            accountBtn.setText(acc);
+                            if (!connected.get()) {
+                                nameField.setText(acc);
+                            }
+                            appendLog("[Tài khoản] Đã đăng nhập: " + acc);
+                            cardLayout.show(cards, "PROFILE");
+                            dialog.pack();
+                            dialog.setLocationRelativeTo(this);
+                            loadProfileHistory.run();
+                        } else {
+                            authFeedback.setForeground(ACCENT_RED);
+                            authFeedback.setText(resp != null ? resp.replaceFirst("^ERR\\s+", "") : "Không có phản hồi từ Server.");
+                        }
+                    });
+                } catch (IOException ex) {
+                    SwingUtilities.invokeLater(() -> {
+                        regBtn.setEnabled(true);
+                        loginBtn.setEnabled(true);
+                        authFeedback.setForeground(ACCENT_RED);
+                        authFeedback.setText("Lỗi kết nối Server: " + ex.getMessage());
+                    });
+                }
+            }, "ui-auth").start();
+        };
+
+        regBtn.addActionListener(e -> submitAuth.accept(true));
+        loginBtn.addActionListener(e -> submitAuth.accept(false));
+        passwordField.addActionListener(e -> submitAuth.accept(false));
+
+        if (loggedInAccount != null) {
+            cardLayout.show(cards, "PROFILE");
+            loadProfileHistory.run();
+        } else {
+            cardLayout.show(cards, "AUTH");
+        }
+
+        dialog.setContentPane(wrapper);
+        dialog.pack();
+        dialog.setMinimumSize(new Dimension(460, dialog.getHeight()));
+        dialog.setLocationRelativeTo(this);
+        dialog.setVisible(true);
+    }
+
+    private void showFriendsDialog() {
+        String rawOwner = loggedInAccount != null ? loggedInAccount : nameField.getText().trim();
+        String owner = rawOwner.isEmpty() ? "Singer" : rawOwner.replaceAll("\\s+", "_");
+
+        JDialog dialog = new JDialog(this, "Danh sách bạn bè", true);
+        dialog.setResizable(false);
+
+        JPanel wrapper = new JPanel(new BorderLayout(0, 12));
+        wrapper.setBackground(BG_DARK);
+        wrapper.setBorder(new EmptyBorder(16, 18, 16, 18));
+
+        JPanel head = new JPanel(new BorderLayout(0, 4));
+        head.setOpaque(false);
+        JLabel title = new JLabel("BẠN BÈ (" + owner + ")");
+        title.setFont(new Font("Segoe UI", Font.BOLD, 15));
+        title.setForeground(ACCENT_CYAN);
+        JLabel subtitle = new JLabel("Kết bạn và xem bạn nào đang hát để vào chung phòng");
+        subtitle.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        subtitle.setForeground(TEXT_MUTED);
+        head.add(title, BorderLayout.NORTH);
+        head.add(subtitle, BorderLayout.SOUTH);
+        wrapper.add(head, BorderLayout.NORTH);
+
+        JPanel center = new JPanel(new BorderLayout(0, 10));
+        center.setOpaque(false);
+
+        JPanel addRow = new JPanel(new BorderLayout(8, 0));
+        addRow.setOpaque(false);
+        JTextField friendInput = createStyledField("", 16);
+        friendInput.setToolTipText("Nhập tên tài khoản hoặc tên ca sĩ muốn kết bạn");
+        NeonButton addFriendBtn = new NeonButton("+ Kết bạn", ACCENT_CYAN);
+        addFriendBtn.setForeground(new Color(10, 18, 28));
+        addRow.add(friendInput, BorderLayout.CENTER);
+        addRow.add(addFriendBtn, BorderLayout.EAST);
+        center.add(addRow, BorderLayout.NORTH);
+
+        DefaultListModel<FriendEntry> friendsModel = new DefaultListModel<>();
+        JList<FriendEntry> friendsList = new JList<>(friendsModel);
+        friendsList.setBackground(BG_INNER);
+        friendsList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        friendsList.setCellRenderer(new FriendCellRenderer());
+        friendsList.setFixedCellHeight(40);
+        JScrollPane sp = wrapScroll(friendsList);
+        sp.setPreferredSize(new Dimension(420, 210));
+        center.add(sp, BorderLayout.CENTER);
+
+        JLabel statusLbl = new JLabel("Đang tải danh sách bạn bè...");
+        statusLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        statusLbl.setForeground(ACCENT_CYAN);
+        center.add(statusLbl, BorderLayout.SOUTH);
+        wrapper.add(center, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        footer.setOpaque(false);
+
+        NeonButton refreshBtn = new NeonButton("Làm mới", BG_CARD_ALT);
+        NeonButton removeBtn = new NeonButton("Xóa bạn", BG_CARD_ALT);
+        NeonButton joinFriendBtn = new NeonButton("Vào phòng", ACCENT_PINK);
+        NeonButton closeBtn = new NeonButton("Đóng", BG_CARD_ALT);
+
+        joinFriendBtn.setEnabled(false);
+        removeBtn.setEnabled(false);
+
+        Runnable updateButtons = () -> {
+            FriendEntry sel = friendsList.getSelectedValue();
+            removeBtn.setEnabled(sel != null);
+            joinFriendBtn.setEnabled(sel != null && sel.online && !sel.room.isEmpty());
+        };
+        friendsList.addListSelectionListener(e -> updateButtons.run());
+
+        java.util.function.Consumer<String> runFriendCmd = cmd -> {
+            statusLbl.setForeground(ACCENT_CYAN);
+            statusLbl.setText("Đang đồng bộ với Server...");
+            new Thread(() -> {
+                try {
+                    String resp = sendQuickTcpRequest(cmd);
+                    SwingUtilities.invokeLater(() -> {
+                        if (resp != null && resp.startsWith("FRIENDLIST ")) {
+                            friendsModel.clear();
+                            String raw = resp.substring(11).trim();
+                            if (!raw.isEmpty()) {
+                                for (String item : raw.split(";")) {
+                                    String[] p = item.split("\\|", 3);
+                                    if (p.length >= 2) {
+                                        boolean on = "1".equals(p[1]);
+                                        String r = p.length >= 3 ? p[2] : "";
+                                        friendsModel.addElement(new FriendEntry(p[0], on, r));
+                                    }
+                                }
+                            }
+                            updateButtons.run();
+                            statusLbl.setForeground(ACCENT_GREEN);
+                            statusLbl.setText("Có " + friendsModel.size() + " người bạn.");
+                        } else {
+                            statusLbl.setForeground(ACCENT_RED);
+                            statusLbl.setText(resp != null ? resp.replaceFirst("^ERR\\s+", "") : "Lỗi phản hồi.");
+                        }
+                    });
+                } catch (IOException ex) {
+                    SwingUtilities.invokeLater(() -> {
+                        statusLbl.setForeground(ACCENT_RED);
+                        statusLbl.setText("Không kết nối được Server: " + ex.getMessage());
+                    });
+                }
+            }, "ui-friends").start();
+        };
+
+        Runnable doAddFriend = () -> {
+            String target = friendInput.getText().trim().replaceAll("\\s+", "_");
+            if (target.isEmpty()) return;
+            friendInput.setText("");
+            runFriendCmd.accept(Protocol.CMD_FRIEND_ADD + " " + owner + " " + target);
+        };
+        addFriendBtn.addActionListener(e -> doAddFriend.run());
+        friendInput.addActionListener(e -> doAddFriend.run());
+        refreshBtn.addActionListener(e -> runFriendCmd.accept(Protocol.CMD_FRIENDS + " " + owner));
+        removeBtn.addActionListener(e -> {
+            FriendEntry sel = friendsList.getSelectedValue();
+            if (sel != null) {
+                runFriendCmd.accept(Protocol.CMD_FRIEND_REMOVE + " " + owner + " " + sel.name);
+            }
+        });
+        joinFriendBtn.addActionListener(e -> {
+            FriendEntry sel = friendsList.getSelectedValue();
+            if (sel == null || !sel.online || sel.room.isEmpty()) return;
+            dialog.dispose();
+            if (connected.get()) {
+                if (sel.room.equals(currentRoom)) {
+                    appendLog("[Bạn bè] Bạn đã ở cùng phòng với " + sel.name + ".");
+                    return;
+                }
+                disconnect();
+            }
+            roomField.setText(sel.room);
+            passField.setText("");
+            connect(false);
+        });
+        closeBtn.addActionListener(e -> dialog.dispose());
+
+        footer.add(refreshBtn);
+        footer.add(removeBtn);
+        footer.add(joinFriendBtn);
+        footer.add(closeBtn);
+        wrapper.add(footer, BorderLayout.SOUTH);
+
+        dialog.setContentPane(wrapper);
+        dialog.pack();
+        dialog.setLocationRelativeTo(this);
+        runFriendCmd.accept(Protocol.CMD_FRIENDS + " " + owner);
+        dialog.setVisible(true);
     }
 
     // --- Tìm kiếm & tải bài hát Online ---
@@ -1151,6 +1542,9 @@ public final class KaraokeClientUI extends JFrame {
                         }
                         if (n < frame.length)
                             break;
+                        if (songActive && localPlaying.get()) {
+                            recordVoiceFrameForScore(frame, micOn.get());
+                        }
                         if (micOn.get()) {
                             byte[] data = new AudioPacket(clientId, sessionToken, seq++,
                                     (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
@@ -1238,6 +1632,7 @@ public final class KaraokeClientUI extends JFrame {
             }
             rebuildQueueUI();
         } else if (line.startsWith("LOAD ")) {
+            finalizeSongScoreIfAny();
             String[] p = line.substring(5).split("\\s+", 3);
             int songIdx = Integer.parseInt(p[0]);
             int size = Integer.parseInt(p[1]);
@@ -1249,6 +1644,7 @@ public final class KaraokeClientUI extends JFrame {
             localPosBytes = 0;
             activeLyricsSongIdx = songIdx;
             activeSongTitle = title;
+            resetScoreTracking(title);
             songActive = true;
             currentLyrics.clear();
             firstLyricMs = -1L;
@@ -1384,6 +1780,7 @@ public final class KaraokeClientUI extends JFrame {
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
             if ("(none)".equals(song)) {
+                finalizeSongScoreIfAny();
                 localPlaying.set(false);
                 songActive = false;
                 activeLyricsSongIdx = -1;
@@ -1728,6 +2125,7 @@ public final class KaraokeClientUI extends JFrame {
     }
 
     private void disconnect() {
+        finalizeSongScoreIfAny();
         stopRecording();
         loadRequestSeq.incrementAndGet();
         localPlaying.set(false);
@@ -1847,6 +2245,78 @@ public final class KaraokeClientUI extends JFrame {
 
     // --- Các kiểu dữ liệu danh sách bài hát & hàng chờ ---
 
+    private void resetScoreTracking(String songTitle) {
+        synchronized (scoreLock) {
+            singTotalFrames = 0;
+            singActiveFrames = 0;
+            singAvgAmpSum = 0;
+            scoringSongTitle = songTitle != null ? songTitle : "";
+        }
+    }
+
+    private void recordVoiceFrameForScore(byte[] pcm, boolean isMicOn) {
+        double avgAmp = 0;
+        if (isMicOn && pcm != null && pcm.length >= 2) {
+            long sum = 0;
+            int samples = pcm.length / 2;
+            for (int i = 0; i + 1 < pcm.length; i += 2) {
+                short s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+                sum += Math.abs((int) s);
+            }
+            avgAmp = (double) sum / samples;
+        }
+        synchronized (scoreLock) {
+            singTotalFrames++;
+            if (isMicOn && avgAmp > 250.0) {
+                singActiveFrames++;
+                singAvgAmpSum += avgAmp;
+            }
+        }
+    }
+
+    private void finalizeSongScoreIfAny() {
+        String title;
+        long total;
+        long active;
+        double ampSum;
+        synchronized (scoreLock) {
+            title = scoringSongTitle;
+            total = singTotalFrames;
+            active = singActiveFrames;
+            ampSum = singAvgAmpSum;
+            singTotalFrames = 0;
+            singActiveFrames = 0;
+            singAvgAmpSum = 0;
+            scoringSongTitle = "";
+        }
+        if (title.isEmpty() || total < 150) return; // ít nhất ~3 giây phát nhạc
+
+        int score;
+        if (active == 0) {
+            score = 0;
+        } else {
+            double ratio = Math.min(1.0, (double) active / total);
+            double meanAmp = ampSum / active;
+            int ampBonus = meanAmp > 1800 ? 5 : (meanAmp > 900 ? 3 : 1);
+            score = Math.min(100, (int) Math.round(62 + ratio * 33 + ampBonus));
+        }
+
+        final int finalScore = score;
+        final String finalTitle = title;
+        SwingUtilities.invokeLater(() -> appendLog("[Chấm điểm] '" + finalTitle + "' — " + finalScore + "/100 điểm"));
+
+        String acc = loggedInAccount;
+        if (acc != null && !acc.isBlank()) {
+            String titleB64 = Base64.getEncoder().encodeToString(finalTitle.getBytes(StandardCharsets.UTF_8));
+            new Thread(() -> {
+                try {
+                    sendQuickTcpRequest(Protocol.CMD_SCORE_ADD + " " + acc + " " + finalScore + " " + titleB64);
+                } catch (IOException ignored) {
+                }
+            }, "ui-score-save").start();
+        }
+    }
+
     private static final class SongEntry {
         final int songId;
         final String title;
@@ -1866,6 +2336,109 @@ public final class KaraokeClientUI extends JFrame {
             this.songId = songId;
             this.title = title;
             this.playing = playing;
+        }
+    }
+
+    static final class HistoryEntry {
+        final String title;
+        final String time;
+        final int score;
+
+        HistoryEntry(String title, String time, int score) {
+            this.title = title;
+            this.time = time;
+            this.score = score;
+        }
+    }
+
+    private static final class HistoryCellRenderer extends JPanel implements ListCellRenderer<HistoryEntry> {
+        private final JLabel titleLbl = new JLabel();
+        private final JLabel timeLbl = new JLabel();
+        private final JLabel scoreLbl = new JLabel();
+
+        HistoryCellRenderer() {
+            setLayout(new BorderLayout(8, 0));
+            setBorder(new EmptyBorder(6, 10, 6, 10));
+            setOpaque(true);
+            titleLbl.setFont(new Font("Segoe UI", Font.BOLD, 12));
+            titleLbl.setForeground(TEXT_PRIMARY);
+            timeLbl.setFont(new Font("Consolas", Font.PLAIN, 10));
+            timeLbl.setForeground(TEXT_MUTED);
+            scoreLbl.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
+            JPanel left = new JPanel(new BorderLayout(0, 2));
+            left.setOpaque(false);
+            left.add(titleLbl, BorderLayout.NORTH);
+            left.add(timeLbl, BorderLayout.SOUTH);
+            add(left, BorderLayout.CENTER);
+            add(scoreLbl, BorderLayout.EAST);
+        }
+
+        @Override
+        public Component getListCellRendererComponent(JList<? extends HistoryEntry> list, HistoryEntry value,
+                                                      int index, boolean isSelected, boolean cellHasFocus) {
+            setBackground(isSelected ? new Color(0, 229, 255, 36) : new Color(21, 24, 40));
+            titleLbl.setText(value.title);
+            timeLbl.setText(value.time);
+            scoreLbl.setText(value.score + " điểm");
+            if (value.score >= 85) {
+                scoreLbl.setForeground(ACCENT_GREEN);
+            } else if (value.score >= 65) {
+                scoreLbl.setForeground(ACCENT_CYAN);
+            } else {
+                scoreLbl.setForeground(ACCENT_ORANGE);
+            }
+            return this;
+        }
+    }
+
+    static final class FriendEntry {
+        final String name;
+        final boolean online;
+        final String room;
+
+        FriendEntry(String name, boolean online, String room) {
+            this.name = name;
+            this.online = online;
+            this.room = room;
+        }
+    }
+
+    private static final class FriendCellRenderer extends JPanel implements ListCellRenderer<FriendEntry> {
+        private final StatusDot dot = new StatusDot(TEXT_MUTED, 8);
+        private final JLabel nameLbl = new JLabel();
+        private final JLabel stateLbl = new JLabel();
+
+        FriendCellRenderer() {
+            setLayout(new BorderLayout(8, 0));
+            setBorder(new EmptyBorder(6, 10, 6, 10));
+            setOpaque(true);
+            nameLbl.setFont(new Font("Segoe UI", Font.BOLD, 12));
+            nameLbl.setForeground(TEXT_PRIMARY);
+            stateLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+
+            JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            left.setOpaque(false);
+            left.add(dot);
+            left.add(nameLbl);
+            add(left, BorderLayout.WEST);
+            add(stateLbl, BorderLayout.EAST);
+        }
+
+        @Override
+        public Component getListCellRendererComponent(JList<? extends FriendEntry> list, FriendEntry value,
+                                                      int index, boolean isSelected, boolean cellHasFocus) {
+            setBackground(isSelected ? new Color(0, 229, 255, 36) : new Color(21, 24, 40));
+            dot.setDotColor(value.online ? ACCENT_GREEN : TEXT_MUTED);
+            nameLbl.setText(value.name);
+            if (value.online) {
+                stateLbl.setForeground(ACCENT_CYAN);
+                stateLbl.setText("Online  •  Phòng: " + value.room);
+            } else {
+                stateLbl.setForeground(TEXT_MUTED);
+                stateLbl.setText("Ngoại tuyến");
+            }
+            return this;
         }
     }
 

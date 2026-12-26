@@ -24,5 +24,13 @@ public final class Protocol {
     public static final String RES_ONLINE_ERR    = "ONLINE_ERR";
     public static final String RES_VIDEO         = "VIDEO";
 
+    public static final String CMD_REGISTER      = "REGISTER";
+    public static final String CMD_LOGIN         = "LOGIN";
+    public static final String CMD_FRIENDS       = "FRIENDS";
+    public static final String CMD_FRIEND_ADD    = "FRIEND_ADD";
+    public static final String CMD_FRIEND_REMOVE = "FRIEND_REMOVE";
+    public static final String CMD_HISTORY       = "HISTORY";
+    public static final String CMD_SCORE_ADD     = "SCORE_ADD";
+
     private Protocol() {}
 }

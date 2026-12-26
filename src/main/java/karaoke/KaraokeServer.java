@@ -6,6 +6,7 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -148,6 +149,9 @@ public class KaraokeServer {
     private volatile int localSongCount = 0;
     private volatile Path songsDir = Paths.get("songs");
     private final Path onlineCacheDir = Paths.get("online_cache");
+    private final Map<String, String> accounts = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> friendsMap = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> historyMap = new ConcurrentHashMap<>();
     private final OnlineSongService onlineSongService = new OnlineSongService();
     private final ExecutorService onlinePool = Executors.newFixedThreadPool(3);
     private final AtomicInteger nextId = new AtomicInteger(1);
@@ -163,6 +167,7 @@ public class KaraokeServer {
         this.songsDir = dir;
         loadSongs(dir);
         this.localSongCount = songs.size();
+        loadAccountsAndFriends();
         rooms.put(DEFAULT_ROOM, new Room(DEFAULT_ROOM, ""));
 
         udp = new DatagramSocket(AudioConfig.UDP_PORT);
@@ -319,6 +324,22 @@ public class KaraokeServer {
 
                 if (cmd.equals("ROOMS")) {
                     out.println("ROOMLIST " + roomList());
+                } else if (cmd.equals(Protocol.CMD_REGISTER)) {
+                    handleRegister(arg, out);
+                } else if (cmd.equals(Protocol.CMD_LOGIN)) {
+                    handleLogin(arg, out);
+                } else if (cmd.equals(Protocol.CMD_FRIENDS)) {
+                    String owner = !arg.isBlank() ? arg.trim() : (me != null ? me.name : "");
+                    out.println("FRIENDLIST " + friendListPayload(owner));
+                } else if (cmd.equals(Protocol.CMD_FRIEND_ADD)) {
+                    handleFriendUpdate(me, arg, true, out);
+                } else if (cmd.equals(Protocol.CMD_FRIEND_REMOVE)) {
+                    handleFriendUpdate(me, arg, false, out);
+                } else if (cmd.equals(Protocol.CMD_HISTORY)) {
+                    String owner = !arg.isBlank() ? arg.trim() : (me != null ? me.name : "");
+                    out.println("HISTORYLIST " + historyPayload(owner));
+                } else if (cmd.equals(Protocol.CMD_SCORE_ADD)) {
+                    handleScoreAdd(me, arg, out);
                 } else if (cmd.equals("CREATE")) {
                     createRoom(arg, out);
                 } else if (cmd.equals("JOIN")) {
@@ -363,6 +384,235 @@ public class KaraokeServer {
             if (me != null) {
                 removeMember(me);
             }
+        }
+    }
+
+    private void handleRegister(String arg, PrintWriter out) {
+        String[] p = arg.trim().split("\\s+", 2);
+        if (p.length < 2 || p[0].isEmpty() || p[1].isEmpty()) {
+            out.println("ERR Vui long nhap day du ten tai khoan va mat khau");
+            return;
+        }
+        String user = p[0];
+        String passHash = sha256(p[1]);
+        if (accounts.putIfAbsent(user, passHash) != null) {
+            out.println("ERR Tai khoan da ton tai");
+            return;
+        }
+        saveAccounts();
+        out.println("REGISTERED " + user);
+    }
+
+    private void handleLogin(String arg, PrintWriter out) {
+        String[] p = arg.trim().split("\\s+", 2);
+        if (p.length < 2 || p[0].isEmpty() || p[1].isEmpty()) {
+            out.println("ERR Vui long nhap day du ten tai khoan va mat khau");
+            return;
+        }
+        String user = p[0];
+        String stored = accounts.get(user);
+        if (stored == null || !stored.equals(sha256(p[1]))) {
+            out.println("ERR Sai ten tai khoan hoac mat khau");
+            return;
+        }
+        out.println("LOGGED_IN " + user);
+    }
+
+    private void handleFriendUpdate(Member me, String arg, boolean add, PrintWriter out) {
+        String[] p = arg.trim().split("\\s+");
+        String owner;
+        String friendName;
+        if (p.length >= 2) {
+            owner = p[0];
+            friendName = p[1];
+        } else if (p.length == 1 && !p[0].isEmpty() && me != null) {
+            owner = me.name;
+            friendName = p[0];
+        } else {
+            out.println("ERR Thieu ten ban be");
+            return;
+        }
+        if (owner.equalsIgnoreCase(friendName)) {
+            out.println("ERR Khong the tu ket ban voi chinh minh");
+            return;
+        }
+        Set<String> set = friendsMap.computeIfAbsent(owner, k -> ConcurrentHashMap.newKeySet());
+        if (add) {
+            set.add(friendName);
+        } else {
+            set.removeIf(f -> f.equalsIgnoreCase(friendName));
+        }
+        saveFriends();
+        out.println("FRIENDLIST " + friendListPayload(owner));
+    }
+
+    private String friendListPayload(String owner) {
+        if (owner == null || owner.isBlank()) return "";
+        Set<String> set = friendsMap.get(owner);
+        if (set == null || set.isEmpty()) return "";
+        List<String> sorted = new ArrayList<>(set);
+        sorted.sort(String.CASE_INSENSITIVE_ORDER);
+        List<String> entries = new ArrayList<>(sorted.size());
+        for (String f : sorted) {
+            String roomName = "";
+            boolean online = false;
+            for (Member m : members.values()) {
+                if (m.name.equalsIgnoreCase(f) && m.room != null) {
+                    online = true;
+                    roomName = m.room.name;
+                    break;
+                }
+            }
+            entries.add(f + "|" + (online ? "1" : "0") + "|" + roomName);
+        }
+        return String.join(";", entries);
+    }
+
+    private void handleScoreAdd(Member me, String arg, PrintWriter out) {
+        String[] p = arg.trim().split("\\s+", 3);
+        String owner;
+        int score;
+        String titleB64;
+        if (p.length >= 3) {
+            owner = p[0];
+            try {
+                score = Integer.parseInt(p[1]);
+            } catch (NumberFormatException e) {
+                out.println("ERR Invalid score");
+                return;
+            }
+            titleB64 = p[2];
+        } else if (p.length == 2 && me != null) {
+            owner = me.name;
+            try {
+                score = Integer.parseInt(p[0]);
+            } catch (NumberFormatException e) {
+                out.println("ERR Invalid score");
+                return;
+            }
+            titleB64 = p[1];
+        } else {
+            out.println("ERR Invalid SCORE_ADD");
+            return;
+        }
+        score = Math.max(0, Math.min(100, score));
+        String stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM HH:mm"));
+        String entry = stamp + "|" + score + "|" + titleB64;
+        List<String> list = historyMap.computeIfAbsent(owner, k -> Collections.synchronizedList(new ArrayList<>()));
+        synchronized (list) {
+            list.add(0, entry);
+            while (list.size() > 50) {
+                list.remove(list.size() - 1);
+            }
+        }
+        saveHistory();
+        out.println("SCORE_OK");
+    }
+
+    private String historyPayload(String owner) {
+        if (owner == null || owner.isBlank()) return "";
+        List<String> list = historyMap.get(owner);
+        if (list == null || list.isEmpty()) return "";
+        synchronized (list) {
+            return String.join(";", list);
+        }
+    }
+
+    private void loadAccountsAndFriends() {
+        try {
+            Files.createDirectories(onlineCacheDir);
+            Path accPath = onlineCacheDir.resolve("accounts.dat");
+            if (Files.isRegularFile(accPath)) {
+                for (String line : Files.readAllLines(accPath, StandardCharsets.UTF_8)) {
+                    String[] p = line.split("\\|", 2);
+                    if (p.length == 2 && !p[0].isEmpty()) {
+                        accounts.put(p[0], p[1]);
+                    }
+                }
+            }
+            Path frPath = onlineCacheDir.resolve("friends.dat");
+            if (Files.isRegularFile(frPath)) {
+                for (String line : Files.readAllLines(frPath, StandardCharsets.UTF_8)) {
+                    String[] p = line.split("\\|", 2);
+                    if (p.length == 2 && !p[0].isEmpty() && !p[1].isEmpty()) {
+                        Set<String> set = ConcurrentHashMap.newKeySet();
+                        for (String f : p[1].split(",")) {
+                            if (!f.isBlank()) set.add(f.trim());
+                        }
+                        friendsMap.put(p[0], set);
+                    }
+                }
+            }
+            Path histPath = onlineCacheDir.resolve("history.dat");
+            if (Files.isRegularFile(histPath)) {
+                for (String line : Files.readAllLines(histPath, StandardCharsets.UTF_8)) {
+                    String[] p = line.split("\t", 2);
+                    if (p.length == 2 && !p[0].isEmpty() && !p[1].isEmpty()) {
+                        List<String> list = Collections.synchronizedList(new ArrayList<>());
+                        for (String item : p[1].split(";")) {
+                            if (!item.isBlank()) list.add(item);
+                        }
+                        historyMap.put(p[0], list);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private synchronized void saveHistory() {
+        try {
+            Files.createDirectories(onlineCacheDir);
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, List<String>> e : historyMap.entrySet()) {
+                synchronized (e.getValue()) {
+                    if (!e.getValue().isEmpty()) {
+                        lines.add(e.getKey() + "\t" + String.join(";", e.getValue()));
+                    }
+                }
+            }
+            Files.write(onlineCacheDir.resolve("history.dat"), lines, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private synchronized void saveAccounts() {
+        try {
+            Files.createDirectories(onlineCacheDir);
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, String> e : accounts.entrySet()) {
+                lines.add(e.getKey() + "|" + e.getValue());
+            }
+            Files.write(onlineCacheDir.resolve("accounts.dat"), lines, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private synchronized void saveFriends() {
+        try {
+            Files.createDirectories(onlineCacheDir);
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, Set<String>> e : friendsMap.entrySet()) {
+                if (!e.getValue().isEmpty()) {
+                    lines.add(e.getKey() + "|" + String.join(",", e.getValue()));
+                }
+            }
+            Files.write(onlineCacheDir.resolve("friends.dat"), lines, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static String sha256(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(input.hashCode());
         }
     }
 
