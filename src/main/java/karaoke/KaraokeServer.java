@@ -32,6 +32,7 @@ public class KaraokeServer {
         volatile Room room;
         volatile int readySongIdx = -1;
         volatile int startedPickSeq = -1;
+        int rxSeq = 0;
 
         Member(short id, String name, int token, PrintWriter out) {
             this.id = id;
@@ -250,10 +251,12 @@ public class KaraokeServer {
         }
     }
 
-    /** Cứ mỗi 20 ms cập nhật tiến độ phát và trộn riêng giọng hát cho từng phòng. */
+    /** Cứ mỗi 20 ms cập nhật tiến độ phát và trộn riêng giọng hát của người khác cho từng thành viên (tránh vọng tiếng). */
     private void mixLoop() {
         long next = System.nanoTime();
-        List<byte[]> frames = new ArrayList<>();
+        List<Member> activeSenders = new ArrayList<>();
+        List<byte[]> senderFrames = new ArrayList<>();
+        List<byte[]> targetFrames = new ArrayList<>();
         while (true) {
             for (Room r : rooms.values()) {
                 byte[] pcm = r.currentSongPcm;
@@ -264,15 +267,30 @@ public class KaraokeServer {
                         onSongFinished(r);
                     }
                 }
-                frames.clear();
+                activeSenders.clear();
+                senderFrames.clear();
                 for (Member m : r.members.values()) {
                     byte[] voice = m.voiceQueue.poll();
-                    if (voice != null) frames.add(voice);
+                    if (voice != null) {
+                        activeSenders.add(m);
+                        senderFrames.add(voice);
+                    }
                 }
-                if (!frames.isEmpty()) {
-                    byte[] out = frames.size() == 1 ? frames.get(0) : mixFrames(frames);
-                    broadcastAudio(r, out, r.mixSeq, r.mixSeq * AudioConfig.FRAME_MS);
-                    r.mixSeq++;
+                if (!activeSenders.isEmpty()) {
+                    for (Member target : r.members.values()) {
+                        if (target.udpAddr == null) continue;
+                        targetFrames.clear();
+                        for (int i = 0; i < activeSenders.size(); i++) {
+                            if (activeSenders.get(i) != target) {
+                                targetFrames.add(senderFrames.get(i));
+                            }
+                        }
+                        if (!targetFrames.isEmpty()) {
+                            byte[] out = targetFrames.size() == 1 ? targetFrames.get(0) : mixFrames(targetFrames);
+                            sendAudioToMember(target, out, target.rxSeq, target.rxSeq * AudioConfig.FRAME_MS);
+                            target.rxSeq++;
+                        }
+                    }
                 }
             }
             next += AudioConfig.FRAME_MS * 1_000_000L;
@@ -1326,14 +1344,12 @@ public class KaraokeServer {
         startSyncWaiter(room, target.songIdx, target.title, pickSeq);
     }
 
-    private void broadcastAudio(Room room, byte[] pcm, int seq, int ts) {
+    private void sendAudioToMember(Member target, byte[] pcm, int seq, int ts) {
+        SocketAddress a = target.udpAddr;
+        if (a == null) return;
         byte[] data = new AudioPacket(Protocol.MUSIC_ID, 0, seq, ts, pcm).toBytes();
-        for (Member m : room.members.values()) {
-            SocketAddress a = m.udpAddr;
-            if (a == null) continue;
-            try {
-                udp.send(new DatagramPacket(data, data.length, a));
-            } catch (IOException ignored) { }
-        }
+        try {
+            udp.send(new DatagramPacket(data, data.length, a));
+        } catch (IOException ignored) { }
     }
 }

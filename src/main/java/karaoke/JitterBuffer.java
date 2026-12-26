@@ -17,6 +17,7 @@ public class JitterBuffer {
     private int expectedSeq = -1;
     private boolean primed = false;
     private byte[] lastFrame;
+    private int emptyPolls = 0;
 
     private long receivedCount = 0;
     private long lostCount = 0;
@@ -60,6 +61,7 @@ public class JitterBuffer {
         AudioPacket pkt = buffer.remove(expectedSeq);
         if (pkt != null) {
             expectedSeq++;
+            emptyPolls = 0;
             lastFrame = pkt.payload;
             return pkt.payload;
         }
@@ -68,11 +70,17 @@ public class JitterBuffer {
         if (!buffer.isEmpty() && buffer.firstKey() > expectedSeq) {
             lostCount++;
             expectedSeq++;
+            emptyPolls = 0;
             return lastFrame != null ? lastFrame : silence;
         }
 
-        // Buffer tạm rỗng (mạng trễ) -> lặp khung trước để tránh khựng tiếng
-        return lastFrame != null ? lastFrame : silence;
+        // Buffer tạm rỗng: chỉ lặp tối đa 2 khung (40 ms) rồi chuyển về im lặng để tránh tiếng ù 50Hz
+        emptyPolls++;
+        if (emptyPolls <= 2 && lastFrame != null) {
+            return lastFrame;
+        }
+        lastFrame = null;
+        return silence;
     }
 
     public synchronized double getPacketLossPercent() {
@@ -94,6 +102,7 @@ public class JitterBuffer {
         expectedSeq = -1;
         primed = false;
         lastFrame = null;
+        emptyPolls = 0;
         receivedCount = 0;
         lostCount = 0;
         lastArrivalMs = -1;

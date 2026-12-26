@@ -121,10 +121,13 @@ public final class KaraokeClientUI extends JFrame {
     private final NeonButton stopBtn = new NeonButton("Dừng", ACCENT_RED, new VectorIcon(VectorIcon.Type.STOP, 12, Color.WHITE));
     private final NeonButton recordBtn = new NeonButton("Ghi âm", BG_CARD_ALT, new VectorIcon(VectorIcon.Type.RECORD, 13, ACCENT_RED));
     private final NeonButton micBtn = new NeonButton("Mic: BẬT", ACCENT_GREEN, new VectorIcon(VectorIcon.Type.MIC, 14, Color.WHITE));
-    private final JSlider musicSlider = new JSlider(0, 100, 80);
-    private final JLabel musicValueLabel = new JLabel("80%");
-    private final JSlider vocalSlider = new JSlider(0, 100, 80);
-    private final JLabel vocalValueLabel = new JLabel("80%");
+    private final NeonButton micConfigBtn = new NeonButton("...", BG_CARD_ALT);
+    private final JSlider musicSlider = new JSlider(0, 100, 45);
+    private final JLabel musicValueLabel = new JLabel("45%");
+    private final JSlider vocalSlider = new JSlider(0, 100, 100);
+    private final JLabel vocalValueLabel = new JLabel("100%");
+    private final JSlider outputSlider = new JSlider(0, 150, 100);
+    private final JLabel outputValueLabel = new JLabel("100%");
 
     // Trạng thái mạng & âm thanh (giữ nguyên logic gốc)
     private Socket tcp;
@@ -154,8 +157,12 @@ public final class KaraokeClientUI extends JFrame {
     private volatile int localPosBytes = 0;
     private final AtomicBoolean localPlaying = new AtomicBoolean(false);
     private volatile WavRecorder recorder;
-    private volatile float musicVolume = 0.8f;
-    private volatile float vocalVolume = 0.8f;
+    private volatile float musicVolume = 0.45f;
+    private volatile float vocalVolume = 1.0f;
+    private volatile float outputVolume = 1.0f;
+    private volatile float micGain = 1.5f;
+    private volatile Mixer.Info selectedMicMixer = null;
+    private final java.util.concurrent.BlockingQueue<byte[]> localMicRecordQueue = new java.util.concurrent.ArrayBlockingQueue<>(8);
 
     // Số thứ tự tải trước nhạc nền để tránh gói tải cũ ghi đè bài mới
     private final AtomicInteger loadRequestSeq = new AtomicInteger(0);
@@ -464,30 +471,45 @@ public final class KaraokeClientUI extends JFrame {
         playbackControls.add(recordBtn);
         bottomBar.add(playbackControls, BorderLayout.WEST);
 
-        // Cụm phải: Mic: BẬT, thanh trượt Nhạc, thanh trượt Giọng
-        JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        // Cụm phải: Mic: BẬT + chọn mic, thanh trượt Nhạc, thanh trượt Giọng
+        JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         audioControls.setOpaque(false);
         audioControls.add(micBtn);
+        micConfigBtn.setToolTipText("Chọn thiết bị Micro & Độ nhạy (Gain)");
+        micConfigBtn.setBorder(new EmptyBorder(7, 9, 7, 9));
+        audioControls.add(micConfigBtn);
 
         JLabel musicLabel = createIconMutedLabel("Nhạc", new VectorIcon(VectorIcon.Type.MUSIC, 14, ACCENT_PINK));
         audioControls.add(musicLabel);
         styleSlider(musicSlider, ACCENT_PINK);
-        musicSlider.setPreferredSize(new Dimension(102, 26));
+        musicSlider.setPreferredSize(new Dimension(78, 26));
         musicValueLabel.setForeground(ACCENT_PINK);
-        musicValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        musicValueLabel.setPreferredSize(new Dimension(36, 20));
+        musicValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        musicValueLabel.setPreferredSize(new Dimension(34, 20));
         audioControls.add(musicSlider);
         audioControls.add(musicValueLabel);
 
         JLabel vocalLabel = createIconMutedLabel("Giọng", new VectorIcon(VectorIcon.Type.VOCAL, 14, ACCENT_CYAN));
         audioControls.add(vocalLabel);
         styleSlider(vocalSlider, ACCENT_CYAN);
-        vocalSlider.setPreferredSize(new Dimension(102, 26));
+        vocalSlider.setPreferredSize(new Dimension(78, 26));
         vocalValueLabel.setForeground(ACCENT_CYAN);
-        vocalValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        vocalValueLabel.setPreferredSize(new Dimension(36, 20));
+        vocalValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        vocalValueLabel.setPreferredSize(new Dimension(38, 20));
         audioControls.add(vocalSlider);
         audioControls.add(vocalValueLabel);
+
+        JLabel outputLabel = new JLabel("Loa");
+        outputLabel.setForeground(TEXT_SECONDARY);
+        outputLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        audioControls.add(outputLabel);
+        styleSlider(outputSlider, ACCENT_GREEN);
+        outputSlider.setPreferredSize(new Dimension(78, 26));
+        outputValueLabel.setForeground(ACCENT_GREEN);
+        outputValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        outputValueLabel.setPreferredSize(new Dimension(38, 20));
+        audioControls.add(outputSlider);
+        audioControls.add(outputValueLabel);
 
         bottomBar.add(audioControls, BorderLayout.EAST);
         return bottomBar;
@@ -540,6 +562,7 @@ public final class KaraokeClientUI extends JFrame {
             micOn.set(on);
             updateMicButtonVisual(on);
         });
+        micConfigBtn.addActionListener(e -> showMicSettingsMenu());
 
         musicSlider.addChangeListener(e -> {
             int val = musicSlider.getValue();
@@ -551,6 +574,12 @@ public final class KaraokeClientUI extends JFrame {
             int val = vocalSlider.getValue();
             vocalVolume = val / 100f;
             vocalValueLabel.setText(val + "%");
+        });
+
+        outputSlider.addChangeListener(e -> {
+            int val = outputSlider.getValue();
+            outputVolume = val / 100f;
+            outputValueLabel.setText(val + "%");
         });
 
         addWindowListener(new WindowAdapter() {
@@ -1414,7 +1443,7 @@ public final class KaraokeClientUI extends JFrame {
                     speaker.open(AudioConfig.format(), AudioConfig.FRAME_BYTES * 8);
                     speaker.start();
 
-                    mic = openMic();
+                    mic = openMic(selectedMicMixer);
                     connected.set(true);
 
                     SwingUtilities.invokeLater(() -> {
@@ -1503,12 +1532,16 @@ public final class KaraokeClientUI extends JFrame {
                         byte[] mixed = AudioConfig.mixAndScale(
                                 musicFrame, Math.round(musicVolume * 100),
                                 voiceFrame, Math.round(vocalVolume * 100));
-                        speaker.write(mixed, 0, mixed.length);
-                        visualizer.pushAudio(mixed);
+                        byte[] speakerOut = AudioConfig.scaleOutputPcm(mixed, outputVolume);
+                        speaker.write(speakerOut, 0, speakerOut.length);
                         WavRecorder rec = recorder;
+                        byte[] selfMicFrame = localMicRecordQueue.poll();
                         if (rec != null) {
                             try {
-                                rec.writeFrame(mixed);
+                                byte[] forRec = selfMicFrame != null
+                                        ? AudioConfig.mixAndScale(mixed, 100, selfMicFrame, Math.round(vocalVolume * 100))
+                                        : mixed;
+                                rec.writeFrame(forRec);
                             } catch (IOException ignored) { }
                         }
                     }
@@ -1527,37 +1560,52 @@ public final class KaraokeClientUI extends JFrame {
         playback.setDaemon(true);
         playback.start();
 
-        if (mic != null) {
-            Thread micTx = new Thread(() -> {
-                byte[] frame = new byte[AudioConfig.FRAME_BYTES];
-                int seq = 1;
-                long t0 = System.currentTimeMillis();
-                try {
-                    while (connected.get() && !udp.isClosed()) {
-                        int n = 0;
-                        while (n < frame.length) {
-                            int r = mic.read(frame, n, frame.length - n);
-                            if (r <= 0)
-                                break;
-                            n += r;
-                        }
-                        if (n < frame.length)
-                            break;
-                        if (songActive && localPlaying.get()) {
-                            recordVoiceFrameForScore(frame, micOn.get());
-                        }
-                        if (micOn.get()) {
-                            byte[] data = new AudioPacket(clientId, sessionToken, seq++,
-                                    (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
-                            udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
-                        }
+        Thread micTx = new Thread(() -> {
+            byte[] frame = new byte[AudioConfig.FRAME_BYTES];
+            int seq = 1;
+            long t0 = System.currentTimeMillis();
+            while (connected.get() && !udp.isClosed()) {
+                TargetDataLine activeMic = mic;
+                if (activeMic == null || !activeMic.isOpen()) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        break;
                     }
-                } catch (IOException ignored) {
+                    continue;
                 }
-            }, "ui-mic-tx");
-            micTx.setDaemon(true);
-            micTx.start();
-        }
+                int n = 0;
+                while (n < frame.length && activeMic == mic && connected.get()) {
+                    int r = activeMic.read(frame, n, frame.length - n);
+                    if (r <= 0) break;
+                    n += r;
+                }
+                if (n < frame.length) continue;
+                boolean isOn = micOn.get();
+                byte[] processed = isOn ? AudioConfig.amplifyPcm(frame, micGain) : frame;
+                if (isOn) {
+                    visualizer.pushAudio(processed);
+                    if (recorder != null && !localMicRecordQueue.offer(processed)) {
+                        localMicRecordQueue.poll();
+                        localMicRecordQueue.offer(processed);
+                    }
+                }
+                if (songActive && localPlaying.get()) {
+                    recordVoiceFrameForScore(processed, isOn);
+                }
+                if (isOn) {
+                    try {
+                        byte[] data = new AudioPacket(clientId, sessionToken, seq++,
+                                (int) (System.currentTimeMillis() - t0), processed).toBytes();
+                        udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }, "ui-mic-tx");
+        micTx.setDaemon(true);
+        micTx.start();
     }
 
     private void readTcpLoop(BufferedReader in) {
@@ -2215,6 +2263,7 @@ public final class KaraokeClientUI extends JFrame {
         micBtn.setEnabled(enabled);
         musicSlider.setEnabled(enabled);
         vocalSlider.setEnabled(enabled);
+        outputSlider.setEnabled(enabled);
         txtSearchOnline.setEnabled(enabled);
         btnSearchOnline.setEnabled(enabled);
     }
@@ -2232,10 +2281,78 @@ public final class KaraokeClientUI extends JFrame {
         logArea.setCaretPosition(logArea.getDocument().getLength());
     }
 
-    private static TargetDataLine openMic() {
+    private void showMicSettingsMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem headerGain = new JMenuItem("Độ nhạy Micro (Gain):");
+        headerGain.setEnabled(false);
+        menu.add(headerGain);
+
+        float[] gains = {1.0f, 1.5f, 2.0f, 2.5f};
+        String[] gainLabels = {"1.0x (Gốc)", "1.5x (Mặc định)", "2.0x (Vừa)", "2.5x (To)"};
+        for (int i = 0; i < gains.length; i++) {
+            final float g = gains[i];
+            JCheckBoxMenuItem item = new JCheckBoxMenuItem(gainLabels[i], Math.abs(micGain - g) < 0.05f);
+            item.addActionListener(ev -> {
+                micGain = g;
+                appendLog("[Micro] Đã đặt độ nhạy mic: " + g + "x");
+            });
+            menu.add(item);
+        }
+
+        menu.addSeparator();
+        JMenuItem headerDev = new JMenuItem("Thiết bị thu âm:");
+        headerDev.setEnabled(false);
+        menu.add(headerDev);
+
+        DataLine.Info info = new DataLine.Info(TargetDataLine.class, AudioConfig.format());
+        JCheckBoxMenuItem defaultItem = new JCheckBoxMenuItem("Mặc định hệ thống", selectedMicMixer == null);
+        defaultItem.addActionListener(ev -> switchMicDevice(null));
+        menu.add(defaultItem);
+
+        for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
+            Mixer m = AudioSystem.getMixer(mi);
+            if (m.isLineSupported(info)) {
+                boolean isSelected = selectedMicMixer != null && selectedMicMixer.getName().equals(mi.getName());
+                JCheckBoxMenuItem devItem = new JCheckBoxMenuItem(mi.getName(), isSelected);
+                devItem.addActionListener(ev -> switchMicDevice(mi));
+                menu.add(devItem);
+            }
+        }
+        menu.show(micConfigBtn, 0, -menu.getPreferredSize().height);
+    }
+
+    private void switchMicDevice(Mixer.Info mixerInfo) {
+        selectedMicMixer = mixerInfo;
+        String devName = mixerInfo != null ? mixerInfo.getName() : "Mặc định hệ thống";
+        if (!connected.get()) {
+            appendLog("[Micro] Đã chọn thiết bị: " + devName);
+            return;
+        }
+        TargetDataLine oldMic = mic;
+        TargetDataLine newMic = openMic(mixerInfo);
+        if (newMic != null) {
+            mic = newMic;
+            if (oldMic != null) {
+                try { oldMic.close(); } catch (Exception ignored) {}
+            }
+            micBtn.setEnabled(true);
+            updateMicButtonVisual(micOn.get());
+            appendLog("[Micro] Đã chuyển sang: " + devName);
+        } else {
+            appendLog("[Lỗi] Không thể mở thiết bị micro: " + devName);
+        }
+    }
+
+    private static TargetDataLine openMic(Mixer.Info mixerInfo) {
         try {
             AudioFormat fmt = AudioConfig.format();
-            TargetDataLine line = AudioSystem.getTargetDataLine(fmt);
+            TargetDataLine line;
+            if (mixerInfo != null) {
+                Mixer mixer = AudioSystem.getMixer(mixerInfo);
+                line = (TargetDataLine) mixer.getLine(new DataLine.Info(TargetDataLine.class, fmt));
+            } else {
+                line = AudioSystem.getTargetDataLine(fmt);
+            }
             line.open(fmt, AudioConfig.FRAME_BYTES * 4);
             line.start();
             return line;
