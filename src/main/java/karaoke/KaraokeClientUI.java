@@ -1495,6 +1495,7 @@ public final class KaraokeClientUI extends JFrame {
                             localPosBytes = end;
                         } else {
                             localPlaying.set(false);
+                            finalizeSongScoreIfAny(true);
                         }
                     }
                     byte[] voiceFrame = jitterBuffer.poll();
@@ -1632,7 +1633,7 @@ public final class KaraokeClientUI extends JFrame {
             }
             rebuildQueueUI();
         } else if (line.startsWith("LOAD ")) {
-            finalizeSongScoreIfAny();
+            finalizeSongScoreIfAny(true);
             String[] p = line.substring(5).split("\\s+", 3);
             int songIdx = Integer.parseInt(p[0]);
             int size = Integer.parseInt(p[1]);
@@ -1780,7 +1781,7 @@ public final class KaraokeClientUI extends JFrame {
         } else if (line.startsWith("NOW ")) {
             String song = line.substring(4);
             if ("(none)".equals(song)) {
-                finalizeSongScoreIfAny();
+                finalizeSongScoreIfAny(true);
                 localPlaying.set(false);
                 songActive = false;
                 activeLyricsSongIdx = -1;
@@ -2125,7 +2126,7 @@ public final class KaraokeClientUI extends JFrame {
     }
 
     private void disconnect() {
-        finalizeSongScoreIfAny();
+        finalizeSongScoreIfAny(false);
         stopRecording();
         loadRequestSeq.incrementAndGet();
         localPlaying.set(false);
@@ -2267,14 +2268,14 @@ public final class KaraokeClientUI extends JFrame {
         }
         synchronized (scoreLock) {
             singTotalFrames++;
-            if (isMicOn && avgAmp > 250.0) {
+            if (isMicOn && avgAmp > 80.0) {
                 singActiveFrames++;
                 singAvgAmpSum += avgAmp;
             }
         }
     }
 
-    private void finalizeSongScoreIfAny() {
+    private void finalizeSongScoreIfAny(boolean showPopup) {
         String title;
         long total;
         long active;
@@ -2289,24 +2290,33 @@ public final class KaraokeClientUI extends JFrame {
             singAvgAmpSum = 0;
             scoringSongTitle = "";
         }
-        if (title.isEmpty() || total < 150) return; // ít nhất ~3 giây phát nhạc
+        if (title.isEmpty() || total < 100) return; // ít nhất ~2 giây phát nhạc
 
         int score;
+        int activePercent = (int) Math.min(100, Math.round((active * 100.0) / total));
         if (active == 0) {
             score = 0;
         } else {
             double ratio = Math.min(1.0, (double) active / total);
             double meanAmp = ampSum / active;
-            int ampBonus = meanAmp > 1800 ? 5 : (meanAmp > 900 ? 3 : 1);
+            int ampBonus = meanAmp > 1500 ? 5 : (meanAmp > 600 ? 3 : 1);
             score = Math.min(100, (int) Math.round(62 + ratio * 33 + ampBonus));
         }
 
         final int finalScore = score;
+        final int finalActivePct = activePercent;
         final String finalTitle = title;
-        SwingUtilities.invokeLater(() -> appendLog("[Chấm điểm] '" + finalTitle + "' — " + finalScore + "/100 điểm"));
-
         String acc = loggedInAccount;
-        if (acc != null && !acc.isBlank()) {
+        boolean hasAccount = acc != null && !acc.isBlank();
+
+        SwingUtilities.invokeLater(() -> {
+            appendLog("[Chấm điểm] '" + finalTitle + "' — " + finalScore + "/100 điểm");
+            if (showPopup) {
+                showScoreResultDialog(finalTitle, finalScore, finalActivePct, hasAccount);
+            }
+        });
+
+        if (hasAccount) {
             String titleB64 = Base64.getEncoder().encodeToString(finalTitle.getBytes(StandardCharsets.UTF_8));
             new Thread(() -> {
                 try {
@@ -2315,6 +2325,114 @@ public final class KaraokeClientUI extends JFrame {
                 }
             }, "ui-score-save").start();
         }
+    }
+
+    private void showScoreResultDialog(String songTitle, int score, int activePercent, boolean savedToAccount) {
+        JDialog dialog = new JDialog(this, "Kết quả chấm điểm", false);
+        dialog.setResizable(false);
+
+        JPanel wrapper = new JPanel(new BorderLayout(0, 12));
+        wrapper.setBackground(BG_DARK);
+        wrapper.setBorder(new EmptyBorder(18, 22, 16, 22));
+
+        String ratingText;
+        Color ratingColor;
+        if (score >= 90) {
+            ratingText = "XUẤT SẮC";
+            ratingColor = ACCENT_GREEN;
+        } else if (score >= 75) {
+            ratingText = "TUYỆT VỜI";
+            ratingColor = ACCENT_CYAN;
+        } else if (score >= 50) {
+            ratingText = "KHÁ TỐT";
+            ratingColor = ACCENT_PINK;
+        } else {
+            ratingText = "CẦN CỐ GẮNG";
+            ratingColor = ACCENT_ORANGE;
+        }
+
+        JPanel head = new JPanel(new BorderLayout(0, 4));
+        head.setOpaque(false);
+        JLabel titleLbl = new JLabel("HOÀN THÀNH BÀI HÁT", SwingConstants.CENTER);
+        titleLbl.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        titleLbl.setForeground(ACCENT_PINK);
+        JLabel songLbl = new JLabel(songTitle, SwingConstants.CENTER);
+        songLbl.setFont(new Font("Segoe UI", Font.BOLD, 15));
+        songLbl.setForeground(TEXT_PRIMARY);
+        head.add(titleLbl, BorderLayout.NORTH);
+        head.add(songLbl, BorderLayout.SOUTH);
+        wrapper.add(head, BorderLayout.NORTH);
+
+        RoundedPanel scoreCard = new RoundedPanel(16, BG_CARD, new Color(ratingColor.getRed(), ratingColor.getGreen(), ratingColor.getBlue(), 110));
+        scoreCard.setLayout(new BoxLayout(scoreCard, BoxLayout.Y_AXIS));
+        scoreCard.setBorder(new EmptyBorder(16, 24, 16, 24));
+
+        JLabel scoreLbl = new JLabel(score + " / 100", SwingConstants.CENTER);
+        scoreLbl.setFont(new Font("Segoe UI", Font.BOLD, 38));
+        scoreLbl.setForeground(ratingColor);
+        scoreLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JLabel ratingLbl = new JLabel(ratingText, SwingConstants.CENTER);
+        ratingLbl.setFont(new Font("Segoe UI", Font.BOLD, 14));
+        ratingLbl.setForeground(ratingColor);
+        ratingLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        String singerName = loggedInAccount != null ? loggedInAccount : nameField.getText().trim();
+        JLabel detailLbl = new JLabel("Ca sĩ: " + singerName + "  •  Thời lượng hát: " + activePercent + "%", SwingConstants.CENTER);
+        detailLbl.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        detailLbl.setForeground(TEXT_SECONDARY);
+        detailLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JLabel saveLbl = new JLabel(savedToAccount
+                ? ("Đã lưu điểm vào lịch sử tài khoản " + loggedInAccount)
+                : "Đăng nhập Tài khoản để lưu lại bảng điểm", SwingConstants.CENTER);
+        saveLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        saveLbl.setForeground(savedToAccount ? ACCENT_GREEN : TEXT_MUTED);
+        saveLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        scoreCard.add(scoreLbl);
+        scoreCard.add(Box.createVerticalStrut(4));
+        scoreCard.add(ratingLbl);
+        scoreCard.add(Box.createVerticalStrut(10));
+        scoreCard.add(detailLbl);
+        scoreCard.add(Box.createVerticalStrut(6));
+        scoreCard.add(saveLbl);
+        wrapper.add(scoreCard, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+        footer.setOpaque(false);
+        final int[] remainSec = {6};
+        NeonButton closeBtn = new NeonButton("Đóng (6s)", ACCENT_CYAN);
+        closeBtn.setForeground(new Color(10, 18, 28));
+        Timer autoCloseTimer = new Timer(1000, null);
+        autoCloseTimer.addActionListener(e -> {
+            remainSec[0]--;
+            if (remainSec[0] <= 0) {
+                autoCloseTimer.stop();
+                dialog.dispose();
+            } else {
+                closeBtn.setText("Đóng (" + remainSec[0] + "s)");
+            }
+        });
+        closeBtn.addActionListener(e -> {
+            autoCloseTimer.stop();
+            dialog.dispose();
+        });
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosed(WindowEvent e) {
+                autoCloseTimer.stop();
+            }
+        });
+        footer.add(closeBtn);
+        wrapper.add(footer, BorderLayout.SOUTH);
+
+        dialog.setContentPane(wrapper);
+        dialog.pack();
+        dialog.setMinimumSize(new Dimension(380, dialog.getHeight()));
+        dialog.setLocationRelativeTo(this);
+        autoCloseTimer.start();
+        dialog.setVisible(true);
     }
 
     private static final class SongEntry {
