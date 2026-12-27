@@ -8,7 +8,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 // Đọc file WAV, đổi về định dạng chuẩn và đưa từng gói 20 ms vào hàng đợi phát. */
-public class MusicPlayer extends Thread {
+public final class MusicPlayer extends Thread {
     private final Path file;
     private final BlockingQueue<byte[]> queue;
     private final Runnable onFinished;

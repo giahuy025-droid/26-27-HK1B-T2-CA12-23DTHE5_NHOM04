@@ -18,42 +18,43 @@ public class TestClient {
         mic.start();
         speaker.start();
 
-        DatagramSocket socket = new DatagramSocket();
-        InetAddress addr = InetAddress.getByName(host);
+        try (DatagramSocket socket = new DatagramSocket()) {
+            InetAddress addr = InetAddress.getByName(host);
 
-        // Luồng nhận + phát
-        Thread rx = new Thread(() -> {
-            byte[] buf = new byte[2048];
-            int expected = -1, lost = 0;
-            try {
-                while (true) {
-                    DatagramPacket p = new DatagramPacket(buf, buf.length);
-                    socket.receive(p);
-                    AudioPacket ap = AudioPacket.parse(p.getData(), p.getLength());
-                    if (ap == null) continue;
-                    if (expected >= 0 && ap.seq > expected) {
-                        lost += ap.seq - expected;
-                        System.out.println("Mat " + lost + " goi (tong)");
+            // Luồng nhận + phát
+            Thread rx = new Thread(() -> {
+                byte[] buf = new byte[2048];
+                int expected = -1, lost = 0;
+                try {
+                    while (true) {
+                        DatagramPacket p = new DatagramPacket(buf, buf.length);
+                        socket.receive(p);
+                        AudioPacket ap = AudioPacket.parse(p.getData(), p.getLength());
+                        if (ap == null) continue;
+                        if (expected >= 0 && ap.seq > expected) {
+                            lost += ap.seq - expected;
+                            System.out.println("Mat " + lost + " goi (tong)");
+                        }
+                        expected = ap.seq + 1;
+                        speaker.write(ap.payload, 0, ap.payload.length);
                     }
-                    expected = ap.seq + 1;
-                    speaker.write(ap.payload, 0, ap.payload.length);
-                }
-            } catch (Exception e) { /* socket đóng */ }
-        }, "rx");
-        rx.setDaemon(true);
-        rx.start();
+                } catch (Exception e) { /* socket đóng */ }
+            }, "rx");
+            rx.setDaemon(true);
+            rx.start();
 
-        // Luồng chính: thu và gửi
-        byte[] frame = new byte[AudioConfig.FRAME_BYTES];
-        int seq = 0;
-        long t0 = System.currentTimeMillis();
-        System.out.println("Dang gui... Ctrl+C de dung");
-        while (true) {
-            int n = 0;
-            while (n < frame.length) n += mic.read(frame, n, frame.length - n);
-            AudioPacket ap = new AudioPacket(userId, seq++, (int) (System.currentTimeMillis() - t0), frame.clone());
-            byte[] data = ap.toBytes();
-            socket.send(new DatagramPacket(data, data.length, addr, port));
+            // Luồng chính: thu và gửi
+            byte[] frame = new byte[AudioConfig.FRAME_BYTES];
+            int seq = 0;
+            long t0 = System.currentTimeMillis();
+            System.out.println("Dang gui... Ctrl+C de dung");
+            while (true) {
+                int n = 0;
+                while (n < frame.length) n += mic.read(frame, n, frame.length - n);
+                AudioPacket ap = new AudioPacket(userId, seq++, (int) (System.currentTimeMillis() - t0), frame.clone());
+                byte[] data = ap.toBytes();
+                socket.send(new DatagramPacket(data, data.length, addr, port));
+            }
         }
     }
 }

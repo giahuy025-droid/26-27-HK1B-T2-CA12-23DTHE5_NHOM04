@@ -2,11 +2,9 @@ package karaoke;
 
 import java.nio.ByteBuffer;
 
-/**
- * Gói UDP: [roomId:2][userId:2][token:4][seq:4][timestampMs:4][payload PCM].
- */
+// Gói UDP: [userId:2][token:4][seq:4][timestampMs:4][payload PCM]. */
 public final class AudioPacket {
-    public static final int HEADER = 16;
+    public static final int HEADER = 14;
 
     public final short roomId;
     public final short userId;
@@ -15,8 +13,11 @@ public final class AudioPacket {
     public final int timestamp;
     public final byte[] payload;
 
-    public AudioPacket(short roomId, short userId, int token, int seq, int timestamp, byte[] payload) {
-        this.roomId = roomId;
+    public AudioPacket(short userId, int seq, int timestamp, byte[] payload) {
+        this(userId, 0, seq, timestamp, payload);
+    }
+
+    public AudioPacket(short userId, int token, int seq, int timestamp, byte[] payload) {
         this.userId = userId;
         this.token = token;
         this.seq = seq;
@@ -30,7 +31,7 @@ public final class AudioPacket {
 
     public byte[] toBytes() {
         ByteBuffer b = ByteBuffer.allocate(HEADER + payload.length);
-        b.putShort(roomId).putShort(userId).putInt(token).putInt(seq).putInt(timestamp).put(payload);
+        b.putShort(userId).putInt(token).putInt(seq).putInt(timestamp).put(payload);
         return b.array();
     }
 
@@ -39,11 +40,11 @@ public final class AudioPacket {
         ByteBuffer b = ByteBuffer.wrap(data, 0, len);
         short rid = b.getShort();
         short uid = b.getShort();
-        int tok = b.getInt();
+        int token = b.getInt();
         int seq = b.getInt();
         int ts = b.getInt();
         byte[] pcm = new byte[len - HEADER];
         b.get(pcm);
-        return new AudioPacket(rid, uid, tok, seq, ts, pcm);
+        return new AudioPacket(uid, token, seq, ts, pcm);
     }
 }

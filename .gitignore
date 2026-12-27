@@ -2,3 +2,12 @@ target/
 nbproject/private/
 songs/
 recordings/
+online_cache/
+
+out/
+tools/
+*.exe
+.idea/
+.vscode/
+*.jar
+*.zip

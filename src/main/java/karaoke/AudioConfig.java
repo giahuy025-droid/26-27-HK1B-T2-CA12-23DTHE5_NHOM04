@@ -25,11 +25,25 @@ public final class AudioConfig {
         return new AudioFormat(SAMPLE_RATE, BITS, CHANNELS, true, false);
     }
 
-    /** Tải trước dữ liệu PCM chuẩn của bài hát từ Server qua cổng TCP FILE_PORT. */
+    /** Tải trước dữ liệu PCM chuẩn của bài hát từ Server qua cổng TCP FILE_PORT (phòng mặc định). */
     public static byte[] downloadSongPcm(String host, int songIdx, int expectedBytes) throws IOException {
+        return downloadSongPcm(host, "default", songIdx, expectedBytes);
+    }
+
+    /** Tải trước dữ liệu PCM chuẩn của bài hát từ một phòng cụ thể qua cổng TCP FILE_PORT. */
+    public static byte[] downloadSongPcm(String host, String room, int songIdx, int expectedBytes) throws IOException {
+        return downloadFileBytes("GET " + room + " " + songIdx, host, expectedBytes);
+    }
+
+    /** Tải trước luồng khung hình video MJPEG của bài hát từ một phòng cụ thể qua cổng TCP FILE_PORT. */
+    public static byte[] downloadSongVideo(String host, String room, int songIdx, int expectedBytes) throws IOException {
+        return downloadFileBytes("GET_VIDEO " + room + " " + songIdx, host, expectedBytes);
+    }
+
+    private static byte[] downloadFileBytes(String command, String host, int expectedBytes) throws IOException {
         try (Socket s = new Socket(host, Protocol.FILE_PORT)) {
             PrintWriter out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true);
-            out.println("GET " + songIdx);
+            out.println(command);
             InputStream in = s.getInputStream();
             ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(expectedBytes, 1024));
             byte[] buf = new byte[8192];
@@ -39,6 +53,64 @@ public final class AudioConfig {
             }
             return baos.toByteArray();
         }
+    }
+
+    /** Lọc bỏ tiếng ù tần số thấp (DC-block), giảm tạp âm nền nhẹ và khuếch đại khung PCM micro. */
+    public static byte[] amplifyPcm(byte[] src, float gain) {
+        if (src == null) return null;
+        byte[] out = new byte[src.length];
+
+        // 1. Lọc thông cao đơn giản loại bỏ nhiễu ù 50/60Hz và lệch DC
+        int samples = src.length / 2;
+        double[] filtered = new double[samples];
+        double prevX = 0;
+        double prevY = 0;
+        double avgAbs = 0;
+        for (int i = 0; i < samples; i++) {
+            int idx = i * 2;
+            short s = (short) ((src[idx] & 0xFF) | (src[idx + 1] << 8));
+            double x = s;
+            double y = x - prevX + 0.95 * prevY;
+            prevX = x;
+            prevY = y;
+            filtered[i] = y;
+            avgAbs += Math.abs(y);
+        }
+        avgAbs = samples > 0 ? (avgAbs / samples) : 0;
+
+        // 2. Cổng giảm nhiễu nhẹ (Noise Gate) khi không nói để tránh khuếch đại tiếng quạt/ù nền
+        double effectiveGain = gain;
+        if (avgAbs < 45.0) {
+            effectiveGain *= 0.15;
+        } else if (avgAbs < 90.0) {
+            effectiveGain *= 0.5;
+        }
+
+        for (int i = 0; i < samples; i++) {
+            int idx = i * 2;
+            int scaled = (int) Math.round(filtered[i] * effectiveGain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            out[idx] = (byte) (scaled & 0xFF);
+            out[idx + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+        return out;
+    }
+
+    /** Điều chỉnh âm lượng đầu ra tổng (loa/tai nghe) cho khung PCM đã phối trộn. */
+    public static byte[] scaleOutputPcm(byte[] src, float gain) {
+        if (src == null) return null;
+        if (Math.abs(gain - 1.0f) < 0.01f) return src;
+        byte[] out = new byte[src.length];
+        for (int i = 0; i + 1 < src.length; i += 2) {
+            short s = (short) ((src[i] & 0xFF) | (src[i + 1] << 8));
+            int scaled = Math.round(s * gain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            out[i] = (byte) (scaled & 0xFF);
+            out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+        return out;
     }
 
     /** Trộn khung nhạc nền và khung giọng hát theo phần trăm âm lượng riêng biệt. */
