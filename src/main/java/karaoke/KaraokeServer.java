@@ -18,14 +18,18 @@ public class KaraokeServer {
 
     static class Member {
         final short id;
+        final short roomId;
+        final int token;
         final String name;
         final PrintWriter out;
         final BlockingQueue<byte[]> voiceQueue = new ArrayBlockingQueue<>(5);
         volatile SocketAddress udpAddr;
         volatile int readySongIdx = -1;
 
-        Member(short id, String name, PrintWriter out) {
+        Member(short id, short roomId, int token, String name, PrintWriter out) {
             this.id = id;
+            this.roomId = roomId;
+            this.token = token;
             this.name = name;
             this.out = out;
         }
@@ -96,9 +100,14 @@ public class KaraokeServer {
                 if (ap == null)
                     continue;
                 Member m = members.get(ap.userId);
-                if (m == null)
+                if (m == null || m.roomId != ap.roomId || m.token != ap.token)
                     continue;
-                m.udpAddr = p.getSocketAddress();
+                SocketAddress sender = p.getSocketAddress();
+                if (m.udpAddr == null) {
+                    m.udpAddr = sender;
+                } else if (!m.udpAddr.equals(sender)) {
+                    continue;
+                }
                 if (ap.payload.length == AudioConfig.FRAME_BYTES) {
                     if (!m.voiceQueue.offer(ap.payload)) {
                         m.voiceQueue.poll();
@@ -188,9 +197,11 @@ public class KaraokeServer {
                         out.println("ERR Already joined");
                         continue;
                     }
-                    me = new Member((short) nextId.getAndIncrement(), arg.isEmpty() ? "User" : arg, out);
+                    int token = new java.security.SecureRandom().nextInt();
+                    me = new Member((short) nextId.getAndIncrement(), Protocol.DEFAULT_ROOM_ID, token,
+                            arg.isEmpty() ? "User" : arg, out);
                     members.put(me.id, me);
-                    out.println("JOINED " + me.id);
+                    out.println("JOINED " + me.id + " " + me.roomId + " " + me.token);
                     broadcastText("USERS " + userList());
                 } else if (me == null) {
                     out.println("ERR Please JOIN first");
@@ -216,6 +227,8 @@ public class KaraokeServer {
             // client ngắt kết nối đột ngột
         } finally {
             if (me != null) {
+                me.udpAddr = null;
+                me.voiceQueue.clear();
                 members.remove(me.id);
                 broadcastText("USERS " + userList());
                 System.out.println(me.name + " left the room");

@@ -25,13 +25,16 @@ public class KaraokeClient {
             System.out.println("Failed to join room: " + resp);
             return;
         }
-        short id = Short.parseShort(resp.substring(7).trim());
-        System.out.println("Joined room, id = " + id);
+        String[] joinParts = resp.substring(7).trim().split("\\s+");
+        short id = Short.parseShort(joinParts[0]);
+        short roomId = joinParts.length > 1 ? Short.parseShort(joinParts[1]) : Protocol.DEFAULT_ROOM_ID;
+        int token = joinParts.length > 2 ? Integer.parseInt(joinParts[2]) : 0;
+        System.out.println("Joined room " + roomId + ", id = " + id);
 
         // Đăng ký địa chỉ UDP với server
         DatagramSocket udp = new DatagramSocket();
         InetAddress serverAddr = InetAddress.getByName(host);
-        byte[] reg = new AudioPacket(id, 0, 0, new byte[0]).toBytes();
+        byte[] reg = new AudioPacket(roomId, id, token, 0, 0, new byte[0]).toBytes();
         udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
 
         // Hàng đợi giọng hát nhận từ UDP và luồng phát đồng bộ nhạc nền + giọng hát mỗi 20 ms
@@ -119,7 +122,7 @@ public class KaraokeClient {
                         }
                         if (n < frame.length) break;
                         if (micOn.get()) {
-                            byte[] data = new AudioPacket(id, seq++, (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
+                            byte[] data = new AudioPacket(roomId, id, token, seq++, (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
                             udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
                         }
                     }

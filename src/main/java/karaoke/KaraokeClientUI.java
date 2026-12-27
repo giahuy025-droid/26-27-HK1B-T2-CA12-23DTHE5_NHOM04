@@ -80,6 +80,8 @@ public class KaraokeClientUI extends JFrame {
     private SourceDataLine speaker;
 
     private short clientId = -1;
+    private short roomId = Protocol.DEFAULT_ROOM_ID;
+    private int sessionToken = 0;
     private volatile String currentHost;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
@@ -374,7 +376,10 @@ public class KaraokeClientUI extends JFrame {
                 if (resp == null || !resp.startsWith("JOINED ")) {
                     throw new IOException("Server rejected join: " + resp);
                 }
-                clientId = Short.parseShort(resp.substring(7).trim());
+                String[] joinParts = resp.substring(7).trim().split("\\s+");
+                clientId = Short.parseShort(joinParts[0]);
+                roomId = joinParts.length > 1 ? Short.parseShort(joinParts[1]) : Protocol.DEFAULT_ROOM_ID;
+                sessionToken = joinParts.length > 2 ? Integer.parseInt(joinParts[2]) : 0;
                 currentHost = finalHost;
                 localPlaying.set(false);
                 localMusicPcm = null;
@@ -382,7 +387,7 @@ public class KaraokeClientUI extends JFrame {
 
                 udp = new DatagramSocket();
                 serverAddr = InetAddress.getByName(finalHost);
-                byte[] reg = new AudioPacket(clientId, 0, 0, new byte[0]).toBytes();
+                byte[] reg = new AudioPacket(roomId, clientId, sessionToken, 0, 0, new byte[0]).toBytes();
                 udp.send(new DatagramPacket(reg, reg.length, serverAddr, AudioConfig.UDP_PORT));
 
                 speaker = AudioSystem.getSourceDataLine(AudioConfig.format());
@@ -511,7 +516,7 @@ public class KaraokeClientUI extends JFrame {
                         if (n < frame.length)
                             break;
                         if (micOn.get()) {
-                            byte[] data = new AudioPacket(clientId, seq++,
+                            byte[] data = new AudioPacket(roomId, clientId, sessionToken, seq++,
                                     (int) (System.currentTimeMillis() - t0), frame.clone()).toBytes();
                             udp.send(new DatagramPacket(data, data.length, serverAddr, AudioConfig.UDP_PORT));
                         }
