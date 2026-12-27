@@ -48,6 +48,7 @@ public class KaraokeClientUI extends JFrame {
 
     private final JLabel nowPlayingTitle = new JLabel("READY TO SING", SwingConstants.CENTER);
     private final JLabel nowPlayingSub = new JLabel("Select a song from the library to start", SwingConstants.CENTER);
+    private final JLabel netStatsLabel = new JLabel("Loss: 0.0%  |  Jitter: 0 ms  |  Buffer: 0", SwingConstants.CENTER);
     private final VisualizerPanel visualizer = new VisualizerPanel();
     private final JTextArea logArea = new JTextArea();
 
@@ -72,6 +73,7 @@ public class KaraokeClientUI extends JFrame {
     private short clientId = -1;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
+    private final JitterBuffer jitterBuffer = new JitterBuffer();
     private volatile float musicVolume = 0.8f;
     private volatile float vocalVolume = 0.8f;
 
@@ -169,14 +171,17 @@ public class KaraokeClientUI extends JFrame {
         stageCard.setLayout(new BorderLayout(0, 12));
         stageCard.setBorder(new EmptyBorder(18, 20, 16, 20));
 
-        JPanel nowPlayingBox = new JPanel(new GridLayout(2, 1, 0, 4));
+        JPanel nowPlayingBox = new JPanel(new GridLayout(3, 1, 0, 4));
         nowPlayingBox.setOpaque(false);
         nowPlayingTitle.setFont(new Font("Segoe UI", Font.BOLD, 24));
         nowPlayingTitle.setForeground(TEXT_PRIMARY);
         nowPlayingSub.setFont(new Font("Segoe UI", Font.PLAIN, 13));
         nowPlayingSub.setForeground(TEXT_MUTED);
+        netStatsLabel.setFont(new Font("Consolas", Font.PLAIN, 12));
+        netStatsLabel.setForeground(ACCENT_CYAN);
         nowPlayingBox.add(nowPlayingTitle);
         nowPlayingBox.add(nowPlayingSub);
+        nowPlayingBox.add(netStatsLabel);
         stageCard.add(nowPlayingBox, BorderLayout.NORTH);
 
         JPanel centerContent = new JPanel(new BorderLayout(0, 12));
@@ -284,6 +289,15 @@ public class KaraokeClientUI extends JFrame {
                 System.exit(0);
             }
         });
+
+        new Timer(500, e -> {
+            if (connected.get()) {
+                netStatsLabel.setText(String.format("Loss: %.1f%%  |  Jitter: %d ms  |  Buffer: %d",
+                        jitterBuffer.getPacketLossPercent(),
+                        jitterBuffer.getJitterMs(),
+                        jitterBuffer.getBufferSize()));
+            }
+        }).start();
     }
 
     private void connect() {
@@ -373,11 +387,8 @@ public class KaraokeClientUI extends JFrame {
                     DatagramPacket p = new DatagramPacket(buf, buf.length);
                     udp.receive(p);
                     AudioPacket ap = AudioPacket.parse(p.getData(), p.getLength());
-                    if (ap != null && ap.payload.length > 0 && speaker != null) {
-                        float gain = (ap.userId == Protocol.MUSIC_ID) ? musicVolume : vocalVolume;
-                        byte[] scaled = scaleVolume(ap.payload, gain);
-                        speaker.write(scaled, 0, scaled.length);
-                        visualizer.pushAudio(scaled);
+                    if (ap != null && ap.payload.length > 0) {
+                        jitterBuffer.push(ap);
                     }
                 }
             } catch (IOException ignored) {
@@ -385,6 +396,24 @@ public class KaraokeClientUI extends JFrame {
         }, "ui-udp-rx");
         udpRx.setDaemon(true);
         udpRx.start();
+
+        Thread playback = new Thread(() -> {
+            try {
+                while (connected.get() && speaker != null) {
+                    byte[] pcm = jitterBuffer.poll();
+                    if (pcm != null) {
+                        byte[] scaled = scaleVolume(pcm, vocalVolume);
+                        speaker.write(scaled, 0, scaled.length);
+                        visualizer.pushAudio(scaled);
+                    }
+                    Thread.sleep(AudioConfig.FRAME_MS);
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "ui-audio-play");
+        playback.setDaemon(true);
+        playback.start();
 
         if (mic != null) {
             Thread micTx = new Thread(() -> {
@@ -512,6 +541,8 @@ public class KaraokeClientUI extends JFrame {
             songIds.clear();
             nowPlayingTitle.setText("READY TO SING");
             nowPlayingSub.setText("Select a song from the library to start");
+            netStatsLabel.setText("Loss: 0.0%  |  Jitter: 0 ms  |  Buffer: 0");
+            jitterBuffer.reset();
             visualizer.reset();
         });
     }
