@@ -152,6 +152,10 @@ public final class KaraokeClientUI extends JFrame {
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean micOn = new AtomicBoolean(true);
     private final JitterBuffer jitterBuffer = new JitterBuffer();
+    private volatile List<LrcParser.LrcLine> currentLyrics = Collections.emptyList();
+    private volatile long songStartMs = 0;
+    private volatile long pausedElapsedMs = 0;
+    private volatile boolean songPaused = false;
     private volatile byte[] localMusicPcm;
     private volatile int localSongIdx = -1;
     private volatile int localPosBytes = 0;
@@ -590,6 +594,12 @@ public final class KaraokeClientUI extends JFrame {
                 System.exit(0);
             }
         });
+
+        new Timer(100, e -> {
+            if (connected.get()) {
+                updateLyricsDisplay();
+            }
+        }).start();
 
         new Timer(500, e -> {
             if (connected.get()) {

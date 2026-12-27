@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 public final class AudioPacket {
     public static final int HEADER = 14;
 
+    public final short roomId;
     public final short userId;
     public final int token;
     public final int seq;
@@ -21,7 +22,11 @@ public final class AudioPacket {
         this.token = token;
         this.seq = seq;
         this.timestamp = timestamp;
-        this.payload = payload;
+        this.payload = payload != null ? payload : new byte[0];
+    }
+
+    public AudioPacket(short userId, int seq, int timestamp, byte[] payload) {
+        this(Protocol.DEFAULT_ROOM_ID, userId, 0, seq, timestamp, payload);
     }
 
     public byte[] toBytes() {
@@ -31,8 +36,9 @@ public final class AudioPacket {
     }
 
     public static AudioPacket parse(byte[] data, int len) {
-        if (len < HEADER) return null;
+        if (data == null || len < HEADER || len > data.length) return null;
         ByteBuffer b = ByteBuffer.wrap(data, 0, len);
+        short rid = b.getShort();
         short uid = b.getShort();
         int token = b.getInt();
         int seq = b.getInt();

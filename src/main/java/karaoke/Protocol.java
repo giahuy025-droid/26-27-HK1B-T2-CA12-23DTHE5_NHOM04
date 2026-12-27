@@ -12,8 +12,10 @@ package karaoke;
 public final class Protocol {
     public static final int TCP_PORT = 5001;
     public static final int FILE_PORT = 5002;
-    // userId dành riêng cho nhạc nền. */
+    /** userId dành riêng cho nhạc nền. */
     public static final short MUSIC_ID = 0;
+    /** roomId mặc định khi chưa chia nhiều phòng. */
+    public static final short DEFAULT_ROOM_ID = 1;
 
     public static final String CMD_ONLINE_SEARCH = "ONLINE_SEARCH";
     public static final String CMD_ONLINE_ADD    = "ONLINE_ADD";

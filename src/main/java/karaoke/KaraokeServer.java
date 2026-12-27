@@ -24,10 +24,12 @@ public class KaraokeServer {
 
     static class Member {
         final short id;
+        final short roomId;
+        final int token;
         final String name;
         final int token;
         final PrintWriter out;
-        final BlockingQueue<byte[]> voiceQueue = new ArrayBlockingQueue<>(5);
+        final TreeMap<Integer, byte[]> timedVoice = new TreeMap<>();
         volatile SocketAddress udpAddr;
         volatile Room room;
         volatile int readySongIdx = -1;
@@ -36,6 +38,8 @@ public class KaraokeServer {
 
         Member(short id, String name, int token, PrintWriter out) {
             this.id = id;
+            this.roomId = roomId;
+            this.token = token;
             this.name = name;
             this.token = token;
             this.out = out;
@@ -240,9 +244,11 @@ public class KaraokeServer {
                 }
 
                 if (ap.payload.length == AudioConfig.FRAME_BYTES) {
-                    if (!m.voiceQueue.offer(ap.payload)) {
-                        m.voiceQueue.poll();
-                        m.voiceQueue.offer(ap.payload);
+                    synchronized (m.timedVoice) {
+                        m.timedVoice.put(ap.timestamp, ap.payload);
+                        while (m.timedVoice.size() > 10) {
+                            m.timedVoice.pollFirstEntry();
+                        }
                     }
                 }
             } catch (IOException e) {
