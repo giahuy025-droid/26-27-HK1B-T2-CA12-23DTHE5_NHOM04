@@ -22,7 +22,7 @@ public class KaraokeServer {
         final int token;
         final String name;
         final PrintWriter out;
-        final BlockingQueue<byte[]> voiceQueue = new ArrayBlockingQueue<>(5);
+        final TreeMap<Integer, byte[]> timedVoice = new TreeMap<>();
         volatile SocketAddress udpAddr;
         volatile int readySongIdx = -1;
 
@@ -109,9 +109,11 @@ public class KaraokeServer {
                     continue;
                 }
                 if (ap.payload.length == AudioConfig.FRAME_BYTES) {
-                    if (!m.voiceQueue.offer(ap.payload)) {
-                        m.voiceQueue.poll();
-                        m.voiceQueue.offer(ap.payload);
+                    synchronized (m.timedVoice) {
+                        m.timedVoice.put(ap.timestamp, ap.payload);
+                        while (m.timedVoice.size() > 10) {
+                            m.timedVoice.pollFirstEntry();
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -134,7 +136,13 @@ public class KaraokeServer {
             }
             frames.clear();
             for (Member m : members.values()) {
-                byte[] voice = m.voiceQueue.poll();
+                byte[] voice = null;
+                synchronized (m.timedVoice) {
+                    Map.Entry<Integer, byte[]> entry = m.timedVoice.pollFirstEntry();
+                    if (entry != null) {
+                        voice = entry.getValue();
+                    }
+                }
                 if (voice != null)
                     frames.add(voice);
             }
@@ -228,7 +236,9 @@ public class KaraokeServer {
         } finally {
             if (me != null) {
                 me.udpAddr = null;
-                me.voiceQueue.clear();
+                synchronized (me.timedVoice) {
+                    me.timedVoice.clear();
+                }
                 members.remove(me.id);
                 broadcastText("USERS " + userList());
                 System.out.println(me.name + " left the room");
@@ -341,7 +351,8 @@ public class KaraokeServer {
             songPosBytes = 0;
             songPaused = false;
             songPlaying = true;
-            broadcastText("START " + idx + " 0");
+            long startEpochMs = System.currentTimeMillis() + 500L;
+            broadcastText("START " + idx + " 0 " + startEpochMs);
             broadcastText("NOW " + title);
         }
     }
